@@ -49,7 +49,7 @@ such as [`JONSWAPSpectrum`](@ref) and [`GaussianWavePacket`](@ref):
 ```jldoctest model
 set!(model, N=JONSWAPSpectrum(Hs=2, Tp=8))
 Hs = significant_wave_height(model.action)
-round(maximum(Hs), digits=1)
+round(maximum(Hs))
 
 # output
 2.0

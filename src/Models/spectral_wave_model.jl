@@ -254,7 +254,7 @@ end
 
 advection_summary(::Nothing) = "Nothing"
 advection_summary(advection::FluxFormAdvection) = advection_summary(advection.x)
-advection_summary(advection) = summary(advection)
+advection_summary(advection) = replace(summary(advection), r"\{.*\}" => "")
 
 function Base.show(io::IO, model::SpectralWaveModel)
     print(io, summary(model), '\n',
