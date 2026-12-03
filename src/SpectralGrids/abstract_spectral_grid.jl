@@ -63,6 +63,34 @@ annular_cell_measures(κᶠ, φᶠ) = [(κᶠ[m+1]^2 - κᶠ[m]^2) / 2 * (φᶠ[
                                  for m in 1:length(κᶠ)-1, n in 1:length(φᶠ)-1]
 
 """
+    coordinate_centers(grid::AbstractSpectralGrid, dim)
+
+Return the cell centers of the spectral coordinate `dim` of `grid`.
+"""
+function coordinate_centers end
+
+"""
+    coordinate_faces(grid::AbstractSpectralGrid, dim)
+
+Return the cell faces of the spectral coordinate `dim` of `grid`.
+"""
+function coordinate_faces end
+
+"""
+    k_components(grid::AbstractSpectralGrid, m, n)
+
+Return the components `(kx, ky)` of the wavevector at the center of the spectral cell `(m, n)`.
+"""
+function k_components end
+
+"""
+    radial_wavenumber(grid::AbstractSpectralGrid, m, n)
+
+Return the magnitude of the wavevector at the center of the spectral cell `(m, n)`.
+"""
+function radial_wavenumber end
+
+"""
     coordinate_size(grid::AbstractSpectralGrid)
 
 Return the number of cells along the two spectral coordinates of `grid`.
@@ -90,12 +118,22 @@ Return the measure ``∫∫ d²k`` of the spectral cell `(m, n)`.
 """
 @inline spectral_cell_measure(grid::AbstractSpectralGrid, m, n) = @inbounds grid.weights[m, n]
 
+"""
+    spectral_first_moment_measures(grid::AbstractSpectralGrid, m, n)
+
+Return the integrals ``∫∫ (k_x, k_y) \\, d²k`` over the spectral cell `(m, n)`.
+"""
 @inline function spectral_first_moment_measures(grid::AbstractSpectralGrid, m, n)
     kx, ky = k_components(grid, m, n)
     weight = spectral_cell_measure(grid, m, n)
     return kx * weight, ky * weight
 end
 
+"""
+    spectral_second_moment_measures(grid::AbstractSpectralGrid, m, n)
+
+Return the integrals ``∫∫ (k_x², k_x k_y, k_y²) \\, d²k`` over the spectral cell `(m, n)`.
+"""
 @inline function spectral_second_moment_measures(grid::AbstractSpectralGrid, m, n)
     kx, ky = k_components(grid, m, n)
     weight = spectral_cell_measure(grid, m, n)

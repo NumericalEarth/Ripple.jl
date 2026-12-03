@@ -1,4 +1,15 @@
+"""
+    Clockwise()
+
+Sense of rotation of a wind: clockwise when viewed from above, as for cyclones in the southern hemisphere.
+"""
 struct Clockwise end
+
+"""
+    Counterclockwise()
+
+Sense of rotation of a wind: counterclockwise when viewed from above, as for cyclones in the northern hemisphere.
+"""
 struct Counterclockwise end
 
 """
@@ -58,6 +69,13 @@ end
     return (x, y)
 end
 
+"""
+    StationaryVortexWind(; center=(0, 0), diameter=1, speed=1, radial_width=0.35, rotation=Counterclockwise())
+
+A ring of wind that circulates around `center`, with a calm eye and a maximum of approximately `speed`
+near a quarter of the `diameter` from the center. `radial_width` is the width of the ring as a fraction
+of the radius of the vortex.
+"""
 struct StationaryVortexWind{C, FT, R} <: AbstractWind
     center :: C
     diameter :: FT
@@ -78,6 +96,15 @@ function StationaryVortexWind(; center=(0.0, 0.0),
     return StationaryVortexWind(center, FT(diameter), FT(speed), FT(radial_width), rotation)
 end
 
+"""
+    IdealizedHurricaneWind(; center=(0, 0), vmax=1, rmax=1, radius=4, inflow_angle=0,
+                             background=(0, 0), rotation=Counterclockwise())
+
+A hurricane whose wind speed increases linearly with distance from `center` up to `vmax` at the radius `rmax`,
+and decays exponentially beyond it over the distance `radius - rmax`. The wind turns toward the center by
+`inflow_angle` (in radians), and `background` is a uniform wind that is added to the hurricane.
+`center` is a tuple `(x, y)` or a function of time, such as a [`LinearStormTrack`](@ref).
+"""
 struct IdealizedHurricaneWind{C, B, FT, R} <: AbstractWind
     center :: C
     vmax :: FT
@@ -104,6 +131,21 @@ function IdealizedHurricaneWind(; center=(0.0, 0.0),
                                   FT(inflow_angle), background, rotation)
 end
 
+"""
+    HollandHurricaneWind(; center=(0, 0), vmax=1, rmax=1, radius=4, shape_parameter=1.5, inflow_angle=0,
+                           background=(0, 0), rotation=Counterclockwise())
+
+A hurricane with the wind profile of Holland (1980),
+
+```math
+V(r) = V_{max} \\sqrt{(r_{max} / r)^B \\exp \\left [ 1 - (r_{max} / r)^B \\right ]} ,
+```
+
+where ``B`` is the `shape_parameter`. Beyond `radius`, the wind additionally decays exponentially over the
+distance `radius - rmax`. The wind turns toward the center by `inflow_angle` (in radians), and `background`
+is a uniform wind that is added to the hurricane. `center` is a tuple `(x, y)` or a function of time,
+such as a [`LinearStormTrack`](@ref).
+"""
 struct HollandHurricaneWind{C, B, FT, R} <: AbstractWind
     center :: C
     vmax :: FT
@@ -171,6 +213,11 @@ end
     return speed
 end
 
+"""
+    wind_velocity(wind, x, y, t=0)
+
+Return the components `(u, v)` of the `wind` velocity at `(x, y, t)`.
+"""
 @inline function wind_velocity(w::StationaryVortexWind, x, y, t=0)
     cx, cy = wind_center(w.center, t)
     dx, dy = x - cx, y - cy
