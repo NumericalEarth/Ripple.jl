@@ -1,0 +1,348 @@
+using Ripple: wind_directional_weight
+
+cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
+
+@testset "Source terms" begin
+    g = 9.81
+
+    # A model without transport, whose action is set to `N`
+    function source_model(sources, spectral_grid, N; grid=column_grid(), kw...)
+        model = SpectralWaveModel(grid, spectral_grid; advection=nothing, sources, kw...)
+        set!(model, N=N)
+        return model
+    end
+
+    @testset "The action convention" begin
+        # Wave action is N = g Ψ / σ, where Ψ is the wavenumber spectrum of surface elevation variance, so that
+        # a JONSWAP spectrum has the significant wave height it was built with...
+        spectral_grid = FrequencyDirectionGrid(arch; frequency=[0.04 * 1.05^(m - 1) for m in 1:60],
+                                               φ=range(0, 2π, length=73)[1:72])
+        N = WaveActionField(column_grid(), spectral_grid)
+        for (Hs, Tp, gamma) in ((2, 8, 3.3), (5, 12, 1), (1, 5, 5))
+            set!(N, JONSWAPSpectrum(; Hs, Tp, gamma, direction=π / 5, spread=0.3))
+            @test host(significant_wave_height(N))[1] ≈ Hs rtol=0.05
+            @test host(mean_direction(N))[1] ≈ π / 5 rtol=1e-3
+            @test host(peak_period(N))[1] ≈ Tp rtol=0.06
+        end
+
+        # ...and the pseudomomentum of a narrow-banded wave field is its Stokes drift, a² σ κ exp(2κz)
+        grid = RectilinearGrid(arch; size=(1, 1, 256), x=(0, 1), y=(0, 1), z=(-200, 0), topology=(Periodic, Periodic, Bounded))
+        narrow = PolarWaveVectorGrid(arch; κ=[0.1], φ=[0.0], κ_faces=[0.0999, 0.1001], φ_faces=[-0.001, 0.001])
+        N = WaveActionField(grid, narrow)
+        amplitude, κ = 1.5, 0.1
+        σ = sqrt(g * κ)
+        variance = amplitude^2 / 2
+        set!(N, g * variance / σ / sum(host(spectral_cell_measures(narrow))))
+        @test host(significant_wave_height(N))[1] ≈ 4 * sqrt(variance) rtol=1e-6
+
+        px, py = pseudomomentum_fields(N, 200.0, QTransform(grid))
+        z = Array(znodes(grid, Center()))
+        @test host(px)[1, 1, :] ≈ amplitude^2 .* σ .* κ .* exp.(2κ .* z) rtol=1e-2
+        @test maximum(abs, host(py)) < 1e-10
+    end
+
+    @testset "Source parameters" begin
+        grid = RectilinearGrid(arch; size=(4, 2), x=(0, 4), y=(0, 2), topology=(Periodic, Periodic, Flat))
+        spectral_grid = polar_grid(Nκ=2, Nφ=4)
+
+        # Rates may be numbers, or functions of (x, y, t), (x, y), or (t)
+        for (rate, expected) in ((0.5, 0.5), ((x, y, t) -> x + 10y + 100t, 2.5 + 15 + 300), ((x, y) -> x + 10y, 2.5 + 15), (t -> 2t, 6))
+            model = source_model(LinearWindInput(; rate), spectral_grid, 2; grid, clock=Clock(time=3.0))
+            production, damping = source_split(model.sources, model, 3, 2, 1, 1)
+            @test production ≈ 2 * expected
+            @test damping == 0
+            @test source_tendency(model.sources, model, 3, 2, 1, 1) ≈ 2 * expected
+            @test implicit_source_rate(model.sources, model, 3, 2, 1, 1) == 0
+        end
+
+        # Negative growth rates are damping
+        model = source_model(LinearWindInput(rate=-0.5), spectral_grid, 2; grid)
+        @test source_split(model.sources, model, 1, 1, 1, 1) == (0, 0.5)
+
+        @test_throws ArgumentError LinearWindInput(rate=(a, b, c, d) -> 1)
+    end
+
+    @testset "Directional weights" begin
+        spectral_grid = cpu(PolarWaveVectorGrid(arch; κ=[1.0], φ=range(0, 2π, length=9)[1:8]))
+        Δφ = π / 4
+
+        # The cell average of cos²(φ) over [-Δφ/2, Δφ/2], and of max(cos(φ), 0) over cells that straddle π/2
+        @test wind_directional_weight(spectral_grid, 1, 1, 0.0, 2) ≈ 1 / 2 + sin(Δφ) / 2Δφ
+        @test wind_directional_weight(spectral_grid, 1, 3, 0.0, 1) ≈ (1 - sin(3π / 8)) / Δφ
+        @test wind_directional_weight(spectral_grid, 1, 5, 0.0, 2) ≈ 0 atol=1e-14
+        @test wind_directional_weight(spectral_grid, 1, 1, 0.0, 0) == 1
+        @test wind_directional_weight(spectral_grid, 1, 3, π / 2, 3) ≈ wind_directional_weight(spectral_grid, 1, 1, 0.0, 3)
+
+        # The weights of cos² average to 1/2 over all directions
+        @test sum(wind_directional_weight(spectral_grid, 1, n, 0.3, 2) for n in 1:8) / 8 ≈ 1 / 4
+
+        cartesian = CartesianWaveVectorGrid(kx=[1.0], ky=[1.0])
+        @test wind_directional_weight(cartesian, 1, 1, 0.0, 2) ≈ 1 / 2
+    end
+
+    @testset "Idealized wind input and dissipation" begin
+        spectral_grid = PolarWaveVectorGrid(arch; κ=[0.5, 1.0], φ=range(0, 2π, length=9)[1:8])
+        cpu_grid = cpu(spectral_grid)
+        action = 0.3
+
+        function split(source, m, n; kw...)
+            model = source_model(source, spectral_grid, action; kw...)
+            return source_split(model.sources, model, 1, 1, m, n)
+        end
+
+        weight = wind_directional_weight(cpu_grid, 2, 2, π / 4, 2)
+        @test weight ≈ wind_directional_weight(cpu_grid, 2, 1, 0.0, 2)
+        @test collect(split(ExponentialWindInput(rate=0.2, direction=π / 4, spreading_power=2), 2, 2)) ≈ [0.2 * weight * action, 0]
+
+        production, damping = split(PowerLawWindInput(rate=0.2, speed=8, reference_speed=2, speed_power=1.5, direction=π / 4), 2, 2)
+        @test production ≈ 0.2 * 4^1.5 * weight * action
+
+        # Waves grow where the wind is faster than the waves
+        c = sqrt(g / 1.0)
+        production, _ = split(WaveAgeWindInput(rate=0.2, speed=2c, direction=0, inverse_wave_age_threshold=0.5, power=2), 2, 1)
+        @test production ≈ 0.2 * (2 - 0.5)^2 * action
+        @test split(WaveAgeWindInput(rate=0.2, speed=0.4c, inverse_wave_age_threshold=0.5), 2, 1) == (0, 0)
+        @test split(WaveAgeWindInput(rate=0.2, speed=2c), 2, 5) == (0, 0)
+
+        m₀ = action * sum(host(spectral_cell_measures(spectral_grid)))
+        κ_factor = spectral_radial_power_average(cpu_grid, 2, 1, 1) / 0.5
+        _, damping = split(WhitecappingDissipation(rate=0.4, saturation_threshold=m₀ / 3, saturation_power=2, reference_wavenumber=0.5), 2, 1)
+        @test damping ≈ 0.4 * (3 - 1)^2 * κ_factor
+        @test split(WhitecappingDissipation(rate=0.4, saturation_threshold=2m₀), 2, 1) == (0, 0)
+
+        weights = host(spectral_cell_measures(spectral_grid))
+        variance = action * sum(sqrt(g * cpu_grid.κ[m]) * weights[m, n] for m in 1:2, n in 1:8) / g
+        Hs = 4 * sqrt(variance)
+        _, damping = split(DepthLimitedBreaking(rate=0.4, depth=Hs / 2, breaking_ratio=0.5, power=1), 1, 1)
+        @test damping ≈ 0.4 * (4 - 1)
+        @test split(DepthLimitedBreaking(rate=0.4, depth=10Hs), 1, 1) == (0, 0)
+
+        _, damping = split(WavenumberDissipation(rate=0.4, reference_wavenumber=0.5, power=2), 2, 1)
+        @test damping ≈ 0.4 * spectral_radial_power_average(cpu_grid, 2, 1, 2) / 0.5^2
+
+        _, damping = split(BottomFriction(rate=0.4, depth=5, reference_depth=10, depth_power=2), 1, 1)
+        @test damping ≈ 0.4 * 2^2
+        @test split(BottomFriction(rate=0.4), 1, 1) == (0, 0.4)
+
+        _, damping = split(IceDamping(rate=0.4, concentration=(x, y) -> 0.25), 1, 1)
+        @test damping ≈ 0.1
+        @test split(IceDamping(rate=0.4, concentration=3), 1, 1) == (0, 0.4)
+
+        _, damping = split(SwellDissipation(rate=0.4, direction=π / 4), 2, 2)
+        @test damping ≈ 0.4 * (1 - weight)
+
+        production, damping = split(RelaxationToSpectrum((x, y, kx, ky) -> 2 + kx; timescale=4), 2, 1)
+        @test production ≈ (2 + 1) / 4
+        @test damping ≈ 1 / 4
+
+        frequency_spectral_grid = frequency_grid(Nf=3, Nφ=4)
+        model = source_model(FrequencyDissipation(rate=0.4, reference_frequency=0.1, power=2), frequency_spectral_grid, action)
+        @test source_split(model.sources, model, 1, 1, 2, 1)[2] ≈
+              0.4 * spectral_frequency_power_average(cpu(frequency_spectral_grid), 2, 1, 2) / 0.1^2
+
+        @test_throws ArgumentError WhitecappingDissipation(saturation_threshold=0)
+        @test_throws ArgumentError RelaxationToSpectrum(identity; timescale=-1)
+        @test_throws ArgumentError PowerLawWindInput(reference_speed=0)
+    end
+
+    @testset "Sets of source terms" begin
+        spectral_grid = polar_grid(Nκ=2, Nφ=4)
+        growth = LinearWindInput(rate=0.2)
+        friction = BottomFriction(rate=0.5)
+        whitecapping = WhitecappingDissipation(rate=1, saturation_threshold=1e-3)
+        sources = SourceTermSet(growth, friction, whitecapping)
+        model = source_model(sources, spectral_grid, 0.3; timestepper=:SemiImplicitEuler)
+
+        @test length(sources) == 3
+        @test summary(sources) == "SourceTermSet(LinearWindInput, BottomFriction, WhitecappingDissipation)"
+
+        splits = [source_split(source, model, 1, 1, 2, 1) for source in (growth, friction, whitecapping)]
+        production, damping = source_split(model.sources, model, 1, 1, 2, 1)
+        @test production ≈ sum(first, splits)
+        @test damping ≈ sum(last, splits)
+        @test damping > 0.5
+
+        # The model tendency is the source tendency, and the semi-implicit step treats damping implicitly
+        compute_tendencies!(model)
+        @test host(model.tendencies)[1, 1, 2, 1] ≈ production - damping * 0.3
+        time_step!(model, 0.1)
+        @test host(model.action)[1, 1, 2, 1] ≈ (0.3 + 0.1 * production) / (1 + 0.1 * damping)
+    end
+
+    @testset "Wind drag" begin
+        @test drag_coefficient(BulkWindDrag(), 10.0) ≈ (0.8 + 0.065 * 10) * 1e-3
+        @test friction_velocity(BulkWindDrag(:linear), 10.0) ≈ 10 * sqrt(1.45e-3)
+        @test drag_coefficient(BulkWindDrag(:capped), 10.0) ≈ (8.058 + 0.967 * 10 - 0.016 * 100) * 1e-4
+        @test drag_coefficient(BulkWindDrag(:capped), 80.0) == 4e-4
+        @test drag_coefficient(BulkWindDrag(:capped), 10f0) isa Float32
+        @test_throws ArgumentError BulkWindDrag(:quadratic)
+    end
+
+    @testset "PressureCorrelationInput" begin
+        spectral_grid = frequency_grid(Nf=12, Nφ=12, minimum_frequency=0.06, ratio=1.15)
+        cpu_grid = cpu(spectral_grid)
+        wind_input = PressureCorrelationInput(wind=15, direction=π / 6)
+        model = source_model(wind_input, spectral_grid, 1e-3)
+        s = model.sources
+
+        # The growth rate of Janssen (1991), evaluated independently
+        function janssen_rate(κ, φ)
+            u★ = 15 * sqrt((0.8 + 0.065 * 15) * 1e-3)
+            σ = sqrt(g * κ)
+            c = σ / κ
+            cosθ = cos(φ - π / 6)
+            cosθ > 0 || return 0.0
+            x = u★ / c + 0.011
+            Z = log(κ * 0.0095 * u★^2 / g) + 0.4 / (x * cosθ)
+            Z < 0 || return 0.0
+            return 1.225 / 1025 * 1.2 / 0.4^2 * exp(Z) * Z^4 * x^2 * cosθ^2 * σ
+        end
+
+        for (m, n) in ((6, 1), (9, 2), (12, 3), (9, 7))
+            κ, φ = cpu_grid.κ[m], cpu_grid.φ[n]
+            production, damping = source_split(s, model, 1, 1, m, n)
+            @test production ≈ janssen_rate(κ, φ) * 1e-3 rtol=1e-10
+            @test damping == 0
+        end
+
+        # Short waves aligned with the wind grow, and waves that travel against the wind do not
+        @test source_split(s, model, 1, 1, 12, 2)[1] > 0
+        @test source_split(s, model, 1, 1, 12, 8)[1] == 0
+
+        # Inside PrecomputedSources, growth is reduced so that the stress on the waves, ρ_w ∫∫ k S d²k,
+        # is at most 0.4 of the wind stress ρ_a u★²
+        model = source_model(wind_input, spectral_grid, 50)
+        capped = source_model(PrecomputedSources(; wind_input), spectral_grid, 50)
+        weights = host(spectral_cell_measures(spectral_grid))
+        τ = [1025 * cpu_grid.κ[m] * janssen_rate(cpu_grid.κ[m], cpu_grid.φ[n]) * 50 * weights[m, n] .* (cos(cpu_grid.φ[n]), sin(cpu_grid.φ[n]))
+             for m in 1:12, n in 1:12]
+        wave_stress = sum(first, τ) * cos(π / 6) + sum(last, τ) * sin(π / 6)
+        wind_stress = 1.225 * 15^2 * (0.8 + 0.065 * 15) * 1e-3
+        @test wave_stress > 0.4 * wind_stress
+        capped_production, _ = source_split(capped.sources, capped, 1, 1, 9, 2)
+        @test capped_production ≈ source_split(s, model, 1, 1, 9, 2)[1] * 0.4 * wind_stress / wave_stress
+
+        calm = source_model(PrecomputedSources(; wind_input), spectral_grid, 1e-9)
+        @test source_split(calm.sources, calm, 1, 1, 9, 2)[1] ≈ janssen_rate(cpu_grid.κ[9], cpu_grid.φ[2]) * 1e-9
+
+        # Winds provide both speed and direction
+        hurricane = HollandHurricaneWind(center=(0.5, -40e3), vmax=40, rmax=40e3, radius=400e3)
+        stormy = source_model(PressureCorrelationInput(wind=hurricane), spectral_grid, 1e-3)
+        @test wind_angle(hurricane, 0.5, 0.5, 0) ≈ π
+        @test source_split(stormy.sources, stormy, 1, 1, 12, 7)[1] > 0
+        @test source_split(stormy.sources, stormy, 1, 1, 12, 1)[1] == 0
+    end
+
+    @testset "Whitecapping" begin
+        spectral_grid = frequency_grid(Nf=8, Nφ=8)
+        cpu_grid = cpu(spectral_grid)
+        action = 0.05
+        weights = host(spectral_cell_measures(spectral_grid))
+
+        # Local saturation B = κ⁴ σ N / g
+        saturation(m) = cpu_grid.κ[m]^4 * sqrt(g * cpu_grid.κ[m]) * action / g
+        threshold = saturation(8) / 3
+        local_saturation = LocalSaturationDissipation(coefficient=-2e-5, saturation_threshold=threshold, power=2)
+        model = source_model(local_saturation, spectral_grid, action)
+        for m in (2, 8)
+            σ = sqrt(g * cpu_grid.κ[m])
+            production, damping = source_split(model.sources, model, 1, 1, m, 1)
+            @test production == 0
+            @test damping ≈ 2e-5 * σ * max(saturation(m) / threshold - 1, 0)^2
+        end
+        @test source_split(model.sources, model, 1, 1, 8, 1)[2] > 0
+        @test source_split(model.sources, model, 1, 1, 1, 1)[2] == 0
+
+        # Mean steepness ᾱ = E κ̄², with variance-weighted means
+        whitecapping = MeanSpectrumWhitecapping()
+        model = source_model(whitecapping, spectral_grid, action)
+        Ψ = [sqrt(g * cpu_grid.κ[m]) * action * weights[m, n] / g for m in 1:8, n in 1:8]
+        E = sum(Ψ)
+        κ̄ = (sum(Ψ[m, n] * sqrt(cpu_grid.κ[m]) for m in 1:8, n in 1:8) / E)^2
+        σ̄ = (sum(Ψ[m, n] * sqrt(sqrt(g * cpu_grid.κ[m])) for m in 1:8, n in 1:8) / E)^2
+        κ = cpu_grid.κ[5]
+        _, damping = source_split(model.sources, model, 1, 1, 5, 3)
+        @test damping ≈ 2.1 * (E * κ̄^2)^2 * σ̄ * (0.4 * κ / κ̄ + 0.6 * (κ / κ̄)^2)
+
+        empty = source_model(whitecapping, spectral_grid, 0)
+        @test source_split(empty.sources, empty, 1, 1, 5, 3) == (0, 0)
+    end
+
+    @testset "DiscreteInteractionApproximation" begin
+        quadruplet = SymmetricQuadruplet()
+        λ = quadruplet.frequency_offset
+
+        # The quadruplet is resonant: 2k = k₊ + k₋ with σ± = (1 ± λ)σ and κ ∝ σ²
+        k⁺ = (1 + λ)^2 .* (cos(quadruplet.direction_offset_plus), sin(quadruplet.direction_offset_plus))
+        k⁻ = (1 - λ)^2 .* (cos(quadruplet.direction_offset_minus), -sin(quadruplet.direction_offset_minus))
+        @test collect(k⁺ .+ k⁻) ≈ [2, 0] atol=1e-12
+        @test rad2deg(quadruplet.direction_offset_plus) ≈ 11.48 atol=0.01
+        @test rad2deg(quadruplet.direction_offset_minus) ≈ 33.56 atol=0.01
+
+        spectral_grid = FrequencyDirectionGrid(arch; frequency=[0.05 * 1.1^(m - 1) for m in 1:30], φ=range(0, 2π, length=37)[1:36])
+        cpu_grid = cpu(spectral_grid)
+        dia = DiscreteInteractionApproximation()
+        spectrum = JONSWAPSpectrum(Hs=3, Tp=8, spread=0.5)
+        model = source_model(dia, spectral_grid, spectrum)
+
+        transfer = Array(Ripple.computed_source_state(model.sources, model))[1, 1, :, :]
+        weights = host(spectral_cell_measures(spectral_grid))
+        κ = cpu_grid.κ
+        σ = sqrt.(g .* κ)
+        @test maximum(abs, transfer) > 0
+
+        # Quadruplet interactions conserve action, energy, and momentum, up to the interpolation
+        # of the interacting waves onto the spectral grid and losses through its high-frequency end
+        action_transfer = transfer .* weights
+        @test abs(sum(action_transfer)) < 0.02 * sum(abs, action_transfer)
+        @test abs(sum(σ .* action_transfer)) < 0.02 * sum(abs, σ .* action_transfer)
+        @test abs(sum(κ .* cos.(cpu_grid.φ') .* action_transfer)) < 0.05 * sum(abs, κ .* action_transfer)
+
+        # ...and move energy from the peak of the spectrum towards lower frequencies
+        frequency_transfer = vec(sum(σ .* action_transfer, dims=2))
+        peak = argmax(vec(sum(host(model.action)[1, 1, :, :] .* weights .* σ, dims=2)))
+        @test sum(frequency_transfer[1:peak-1]) > 0
+
+        # The interactions are cubic in the wave action
+        doubled = source_model(dia, spectral_grid, 2 .* host(model.action))
+        doubled_transfer = Array(Ripple.computed_source_state(doubled.sources, doubled))[1, 1, :, :]
+        @test doubled_transfer ≈ 8 .* transfer
+
+        still = source_model(dia, spectral_grid, 0)
+        @test all(Array(Ripple.computed_source_state(still.sources, still)) .== 0)
+
+        # Gains are production, and losses are damping
+        m, n = Tuple(argmax(transfer))
+        @test source_split(model.sources, model, 1, 1, m, n) == (transfer[m, n], 0)
+        m, n = Tuple(argmin(transfer))
+        production, damping = source_split(model.sources, model, 1, 1, m, n)
+        @test production == 0
+        @test damping ≈ min(-transfer[m, n] / host(model.action)[1, 1, m, n], 1)
+
+        @test_throws ArgumentError SpectralWaveModel(column_grid(), polar_grid(); sources=dia)
+        linear = FrequencyDirectionGrid(arch; frequency=0.05:0.01:0.2, φ=range(0, 2π, length=13)[1:12])
+        @test_throws ArgumentError SpectralWaveModel(column_grid(), linear; sources=dia)
+    end
+
+    @testset "PrecomputedSources" begin
+        spectral_grid = frequency_grid(Nf=16, Nφ=12)
+        wind_input = PressureCorrelationInput(wind=12)
+        dissipation = LocalSaturationDissipation()
+        nonlinear = DiscreteInteractionApproximation()
+        sources = PrecomputedSources(; wind_input, dissipation, nonlinear)
+        model = source_model(sources, spectral_grid, JONSWAPSpectrum(Hs=1, Tp=6); timestepper=:SemiImplicitEuler)
+
+        capped = PrecomputedSources(; wind_input)
+        splits = [source_split(source, model, 1, 1, 8, 1) for source in (capped, dissipation, nonlinear)]
+        production, damping = source_split(model.sources, model, 1, 1, 8, 1)
+        @test production ≈ sum(first, splits)
+        @test damping ≈ sum(last, splits)
+
+        initial_height = host(significant_wave_height(model.action))[1]
+        for _ in 1:20
+            time_step!(model, 30)
+        end
+        @test all(isfinite, host(model.action))
+        @test host(significant_wave_height(model.action))[1] > initial_height
+    end
+end

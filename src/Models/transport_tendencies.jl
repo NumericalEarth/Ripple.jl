@@ -1,0 +1,221 @@
+#####
+##### Transport of wave action in physical and spectral space, in flux form:
+#####
+#####     ∂t N = - ∇ₓ ⋅ (c N) - (1/κ) ∂κ (κ κ̇ N) - ∂φ (φ̇ N)
+#####
+##### Physical transport uses Oceananigans' advection schemes: each spectral bin is a tracer that is
+##### advected by the velocity c = (cᵍ + k ⋅ ∂κU) k̂ + U, where cᵍ is the intrinsic group speed and U is
+##### the Doppler velocity. Spectral transport, or refraction, uses fifth-order WENO reconstruction.
+#####
+
+"""
+    SpectralBin(data, m, n)
+
+The horizontal slab of wave action in the spectral cell `(m, n)`, indexed with `(i, j, k)` like a tracer field.
+"""
+struct SpectralBin{D}
+    data :: D
+    m :: Int
+    n :: Int
+end
+
+@inline Base.getindex(c::SpectralBin, i, j, k) = @inbounds c.data[i, j, 1, c.m, c.n]
+
+"""
+    BinVelocity{dim}(group_velocity, doppler, κ, cosφ, sinφ, m, n, di, dj)
+
+The component `dim` of the velocity that advects the spectral cell `(m, n)` in physical space,
+evaluated on cell faces by averaging the two adjacent cell centers.
+"""
+struct BinVelocity{dim, C, D, FT}
+    group_velocity :: C
+    doppler :: D
+    κ :: FT
+    cosφ :: FT
+    sinφ :: FT
+    m :: Int
+    n :: Int
+    di :: Int
+    dj :: Int
+
+    BinVelocity{dim}(group_velocity::C, doppler::D, κ::FT, cosφ, sinφ, m, n, di, dj) where {dim, C, D, FT} =
+        new{dim, C, D, FT}(group_velocity, doppler, κ, cosφ, sinφ, m, n, di, dj)
+end
+
+@inline direction_cosine(u::BinVelocity{1}) = u.cosφ
+@inline direction_cosine(u::BinVelocity{2}) = u.sinφ
+
+@inline doppler_component(::BinVelocity{1, <:Any, Nothing}, i, j) = 0
+@inline doppler_component(::BinVelocity{2, <:Any, Nothing}, i, j) = 0
+
+# U + (k ⋅ ∂κU) k̂ at cell centers
+@inline function doppler_component(u::BinVelocity{1}, i, j)
+    D = u.doppler
+    @inbounds radial = u.κ * (u.cosφ * D.∂κUx[i, j, u.m] + u.sinφ * D.∂κUy[i, j, u.m])
+    return @inbounds D.Ux[i, j, u.m] + radial * u.cosφ
+end
+
+@inline function doppler_component(u::BinVelocity{2}, i, j)
+    D = u.doppler
+    @inbounds radial = u.κ * (u.cosφ * D.∂κUx[i, j, u.m] + u.sinφ * D.∂κUy[i, j, u.m])
+    return @inbounds D.Uy[i, j, u.m] + radial * u.sinφ
+end
+
+@inline centered_velocity(u::BinVelocity, i, j) =
+    group_velocity_component(u.group_velocity, i, j, u.m, u.n) + doppler_component(u, i, j)
+
+@inline Base.getindex(u::BinVelocity{1}, i, j, k) = (centered_velocity(u, i - u.di, j) + centered_velocity(u, i, j)) / 2
+@inline Base.getindex(u::BinVelocity{2}, i, j, k) = (centered_velocity(u, i, j - u.dj) + centered_velocity(u, i, j)) / 2
+
+#####
+##### Fifth-order WENO reconstruction (Jiang and Shu, 1996) for spectral advection
+#####
+
+@inline function weno5_reconstruction(ψ₋₂, ψ₋₁, ψ₀, ψ₊₁, ψ₊₂)
+    FT = typeof(ψ₀)
+    ε = 10^4 * eps(FT)
+
+    p₀ = ( 2 * ψ₋₂ - 7 * ψ₋₁ + 11 * ψ₀) / 6
+    p₁ = (-ψ₋₁ + 5 * ψ₀ + 2 * ψ₊₁) / 6
+    p₂ = ( 2 * ψ₀ + 5 * ψ₊₁ - ψ₊₂) / 6
+
+    β₀ = 13 * (ψ₋₂ - 2 * ψ₋₁ + ψ₀)^2 / 12 + (ψ₋₂ - 4 * ψ₋₁ + 3 * ψ₀)^2 / 4
+    β₁ = 13 * (ψ₋₁ - 2 * ψ₀ + ψ₊₁)^2 / 12 + (ψ₋₁ - ψ₊₁)^2 / 4
+    β₂ = 13 * (ψ₀ - 2 * ψ₊₁ + ψ₊₂)^2 / 12 + (3 * ψ₀ - 4 * ψ₊₁ + ψ₊₂)^2 / 4
+
+    α₀ = 1 / (10 * (ε + β₀)^2)
+    α₁ = 6 / (10 * (ε + β₁)^2)
+    α₂ = 3 / (10 * (ε + β₂)^2)
+
+    return (α₀ * p₀ + α₁ * p₁ + α₂ * p₂) / (α₀ + α₁ + α₂)
+end
+
+"""
+    upwind_face_value(ψ₋₂, ψ₋₁, ψ₀, ψ₊₁, ψ₊₂, ψ₊₃, velocity, has_stencil)
+
+Return the upwind-biased reconstruction of `ψ` at the face between `ψ₀` and `ψ₊₁`: fifth-order WENO
+if `has_stencil`, and first-order upwind otherwise.
+"""
+@inline function upwind_face_value(ψ₋₂, ψ₋₁, ψ₀, ψ₊₁, ψ₊₂, ψ₊₃, velocity, has_stencil)
+    rightward = velocity >= 0
+    high_order = ifelse(rightward,
+                        weno5_reconstruction(ψ₋₂, ψ₋₁, ψ₀, ψ₊₁, ψ₊₂),
+                        weno5_reconstruction(ψ₊₃, ψ₊₂, ψ₊₁, ψ₀, ψ₋₁))
+    low_order = ifelse(rightward, ψ₀, ψ₊₁)
+    return ifelse(has_stencil, high_order, low_order)
+end
+
+@inline periodic_index(i, N) = mod1(i, N)
+@inline clamped_index(i, N) = ifelse(i < 1, 1, ifelse(i > N, N, i))
+
+# Wave action at the wavenumber face between the cells m and m+1. The stencil shrinks to first-order
+# upwind next to the ends of the bounded wavenumber coordinate.
+@inline function κ_face_action(N, i, j, m, n, velocity)
+    Nκ = size(N, 4)
+    has_stencil = (m - 2 >= 1) & (m + 3 <= Nκ)
+    @inbounds return upwind_face_value(N[i, j, 1, clamped_index(m - 2, Nκ), n],
+                                       N[i, j, 1, clamped_index(m - 1, Nκ), n],
+                                       N[i, j, 1, clamped_index(m, Nκ), n],
+                                       N[i, j, 1, clamped_index(m + 1, Nκ), n],
+                                       N[i, j, 1, clamped_index(m + 2, Nκ), n],
+                                       N[i, j, 1, clamped_index(m + 3, Nκ), n], velocity, has_stencil)
+end
+
+@inline direction_index(n, Nφ, periodic) = ifelse(periodic, periodic_index(n, Nφ), clamped_index(n, Nφ))
+
+# Wave action at the direction face between the cells n and n+1
+@inline function φ_face_action(N, i, j, m, n, velocity, periodic)
+    Nφ = size(N, 5)
+    has_stencil = ifelse(periodic, Nφ >= 5, (n - 2 >= 1) & (n + 3 <= Nφ))
+    @inbounds return upwind_face_value(N[i, j, 1, m, direction_index(n - 2, Nφ, periodic)],
+                                       N[i, j, 1, m, direction_index(n - 1, Nφ, periodic)],
+                                       N[i, j, 1, m, direction_index(n, Nφ, periodic)],
+                                       N[i, j, 1, m, direction_index(n + 1, Nφ, periodic)],
+                                       N[i, j, 1, m, direction_index(n + 2, Nφ, periodic)],
+                                       N[i, j, 1, m, direction_index(n + 3, Nφ, periodic)], velocity, has_stencil)
+end
+
+#####
+##### Refraction velocities
+#####
+
+# Rate of strain of the Doppler velocity along the wave direction: k̂ ⋅ ∇U ⋅ k̂
+@inline along_wave_strain(D, i, j, m, cosφ, sinφ) =
+    @inbounds cosφ^2 * D.∂xUx[i, j, m] + cosφ * sinφ * (D.∂xUy[i, j, m] + D.∂yUx[i, j, m]) + sinφ^2 * D.∂yUy[i, j, m]
+
+# κ κ̇ = -κ² k̂ ⋅ ∇U ⋅ k̂ at the wavenumber face between the cells m and m+1
+@inline function κ_face_flux_velocity(D, spectral_grid, i, j, m, cosφ, sinφ)
+    Nκ = length(spectral_grid.κ)
+    m⁻ = clamped_index(m, Nκ)
+    m⁺ = clamped_index(m + 1, Nκ)
+    strain = (along_wave_strain(D, i, j, m⁻, cosφ, sinφ) + along_wave_strain(D, i, j, m⁺, cosφ, sinφ)) / 2
+    @inbounds κᶠ = spectral_grid.κ_faces[m + 1]
+    interior_face = (m >= 1) & (m < Nκ)
+    return ifelse(interior_face, -κᶠ^2 * strain, zero(strain))
+end
+
+# φ̇ = cosφ sinφ (∂x Ux - ∂y Uy) + sin²φ ∂x Uy - cos²φ ∂y Ux at the direction face between the cells n and n+1
+@inline function φ_face_velocity(D, i, j, m, n)
+    Nφ = length(D.cosφᶜ)
+    @inbounds cosφ = D.cosφᶠ[n + 1]
+    @inbounds sinφ = D.sinφᶠ[n + 1]
+    φ̇ = @inbounds cosφ * sinφ * (D.∂xUx[i, j, m] - D.∂yUy[i, j, m]) + sinφ^2 * D.∂xUy[i, j, m] - cosφ^2 * D.∂yUx[i, j, m]
+    interior_face = D.periodic_φ | ((n >= 1) & (n < Nφ))
+    return ifelse(interior_face, φ̇, zero(φ̇))
+end
+
+@inline refraction_tendency(i, j, m, n, spectral_grid, ::Nothing, N) = 0
+
+@inline function refraction_tendency(i, j, m, n, spectral_grid, D, N)
+    @inbounds begin
+        cosφ = D.cosφᶜ[n]
+        sinφ = D.sinφᶜ[n]
+        Δφ = spectral_grid.φ_faces[n + 1] - spectral_grid.φ_faces[n]
+        half_Δκ² = (spectral_grid.κ_faces[m + 1]^2 - spectral_grid.κ_faces[m]^2) / 2
+    end
+
+    κκ̇⁺ = κ_face_flux_velocity(D, spectral_grid, i, j, m, cosφ, sinφ)
+    κκ̇⁻ = κ_face_flux_velocity(D, spectral_grid, i, j, m - 1, cosφ, sinφ)
+    κ_flux⁺ = κκ̇⁺ * κ_face_action(N, i, j, m, n, κκ̇⁺)
+    κ_flux⁻ = κκ̇⁻ * κ_face_action(N, i, j, m - 1, n, κκ̇⁻)
+
+    φ̇⁺ = φ_face_velocity(D, i, j, m, n)
+    φ̇⁻ = φ_face_velocity(D, i, j, m, n - 1)
+    φ_flux⁺ = φ̇⁺ * φ_face_action(N, i, j, m, n, φ̇⁺, D.periodic_φ)
+    φ_flux⁻ = φ̇⁻ * φ_face_action(N, i, j, m, n - 1, φ̇⁻, D.periodic_φ)
+
+    return -(κ_flux⁺ - κ_flux⁻) / half_Δκ² - (φ_flux⁺ - φ_flux⁻) / Δφ
+end
+
+#####
+##### Tendency kernel
+#####
+
+@inline bin_direction(grid::PolarSpectralGrid, m, n) = @inbounds (grid.κ[m], cos(grid.φ[n]), sin(grid.φ[n]))
+
+@inline function bin_direction(grid, m, n)
+    kx, ky = k_components(grid, m, n)
+    κ = hypot(kx, ky)
+    return κ, kx / κ, ky / κ
+end
+
+@kernel function _compute_tendency!(G, N, grid, spectral_grid, advection, group_velocity, doppler, refraction,
+                                    sources, source_state, fields, di, dj)
+    i, j, m, n = @index(Global, NTuple)
+
+    κ, cosφ, sinφ = bin_direction(spectral_grid, m, n)
+    u = BinVelocity{1}(group_velocity.x, doppler, κ, cosφ, sinφ, m, n, di, dj)
+    v = BinVelocity{2}(group_velocity.y, doppler, κ, cosφ, sinφ, m, n, di, dj)
+    velocities = (; u, v, w = ZeroField(eltype(grid)))
+    c = SpectralBin(N, m, n)
+    k = size(grid, 3)
+
+    transport = -div_Uc(i, j, k, grid, advection, velocities, c)
+    refraction_term = refraction_tendency(i, j, m, n, spectral_grid, refraction, N)
+    source = bin_source_tendency(sources, source_state, fields, i, j, m, n)
+
+    @inbounds G[i, j, 1, m, n] = transport + refraction_term + source
+end
+
+@inline bin_source_tendency(::Nothing, state, fields, i, j, m, n) = 0
+@inline bin_source_tendency(sources, state, fields, i, j, m, n) = source_tendency(sources, state, fields, i, j, m, n)

@@ -1,99 +1,62 @@
-#####
-##### Bulk statistics. Like the moment diagnostics, single-cell quantities
-##### return 2D-slab Fields backed by a KernelFunctionOperation; volume
-##### integrals materialize a per-cell area-density Field and then `sum`
-##### it, so all reductions stay on the field's architecture.
-#####
+# Deep-water intrinsic frequency σ = √(gκ) integrated over a spectral cell.
+# Polar grids use the exact annular integral; other grids use the cell-center value.
+deep_water_frequency_measure(grid::PolarSpectralGrid, m, n, g) = sqrt(g) * spectral_radial_power_measure(grid, m, n, 1 // 2)
+deep_water_frequency_measure(grid, m, n, g) = sqrt(g * radial_wavenumber(grid, m, n)) * spectral_cell_measure(grid, m, n)
 
-# `m0(N)` is ≥ 0 by construction, so we don't need `max(., 0)` paranoia.
-significant_wave_height(N::ProductField) = Field(4 * sqrt(m0(N)))
+# Deep-water group speed √(g/κ)/2 integrated over a spectral cell.
+deep_water_group_speed_measure(grid::PolarSpectralGrid, m, n, g) = sqrt(g) / 2 * spectral_radial_power_measure(grid, m, n, -1 // 2)
+deep_water_group_speed_measure(grid, m, n, g) = sqrt(g / radial_wavenumber(grid, m, n)) / 2 * spectral_cell_measure(grid, m, n)
 
-#####
-##### Per-cell measure builders for deep-water energy / group speed.
-##### Polar / FrequencyDirection grids use the exact annular finite-volume
-##### measure (`spectral_radial_power_measure(..., 1/2)` for energy and
-##### `..., -1/2` for inverse-phase-speed). Generic grids fall back to the
-##### midpoint approximation.
-#####
+deep_water_energy_measures(N, g) =
+    spectral_table((grid, m, n) -> deep_water_frequency_measure(grid, m, n, g), N.spectral_grid, eltype(N))
 
-@inline _deep_water_frequency_cell(cgrid, m, n, g) =
-    sqrt(g * max(radial_wavenumber(cgrid, m, n),
-                 zero(radial_wavenumber(cgrid, m, n)))) *
-    spectral_cell_measure(cgrid, m, n)
+"""
+    surface_elevation_variance(N::ProductField; gravitational_acceleration=9.81)
 
-@inline _deep_water_frequency_cell(cgrid::Union{PolarWaveVectorGrid, FrequencyDirectionGrid},
-                                   m, n, g) =
-    sqrt(g) * spectral_radial_power_measure(cgrid, m, n, 1//2)
+Return a `Field` for the variance of the surface elevation, ``⟨η²⟩ = ∫∫ σ N \\, d²k / g``, where ``σ = \\sqrt{g κ}``
+is the deep-water frequency.
+"""
+surface_elevation_variance(N::ProductField; gravitational_acceleration=default_gravitational_acceleration) =
+    spectral_sum(N, deep_water_energy_measures(N, gravitational_acceleration) ./ gravitational_acceleration)
 
-@inline function _deep_water_group_speed_cell(cgrid, m, n, g)
-    k = max(radial_wavenumber(cgrid, m, n), zero(radial_wavenumber(cgrid, m, n)))
-    c = iszero(k) ? oftype(float(k), Inf) : sqrt(g / k) / 2
-    return c * spectral_cell_measure(cgrid, m, n)
-end
+"""
+    significant_wave_height(N::ProductField; gravitational_acceleration=9.81)
 
-@inline _deep_water_group_speed_cell(cgrid::Union{PolarWaveVectorGrid, FrequencyDirectionGrid},
-                                     m, n, g) =
-    sqrt(g) / 2 * spectral_radial_power_measure(cgrid, m, n, -1//2)
+Return a `Field` for the significant wave height ``H_s = 4 \\sqrt{⟨η²⟩}``,
+where ``⟨η²⟩`` is the [`surface_elevation_variance`](@ref).
+"""
+significant_wave_height(N::ProductField; kw...) = Field(4 * sqrt(surface_elevation_variance(N; kw...)))
 
-function _deep_water_energy_measures(cgrid, g, FT)
-    Nκ, Nφ = coordinate_size(cgrid)
-    M = Array{FT}(undef, Nκ, Nφ)
-    @inbounds for n in 1:Nφ, m in 1:Nκ
-        M[m, n] = _deep_water_frequency_cell(cgrid, m, n, g)
-    end
-    return on_architecture(architecture(cgrid), M)
-end
+"""
+    total_action(N::ProductField)
 
-function _deep_water_group_speed_measures(cgrid, g, FT)
-    Nκ, Nφ = coordinate_size(cgrid)
-    M = Array{FT}(undef, Nκ, Nφ)
-    @inbounds for n in 1:Nφ, m in 1:Nκ
-        M[m, n] = _deep_water_group_speed_cell(cgrid, m, n, g)
-    end
-    return on_architecture(architecture(cgrid), M)
-end
+Return the integral of `N` over both physical and spectral space.
+"""
+total_action(N::ProductField) = spectral_area_integral(N, spectral_cell_measures(N.spectral_grid))
 
-#####
-##### Deep-water energy density and group speed.
-#####
+"""
+    deep_water_energy_density(N::ProductField; gravitational_acceleration=9.81)
 
-function deep_water_energy_density(N::ProductField; gravity=9.81)
-    cgrid = coordinate_grid(N)
-    FT = eltype(N)
-    measures = _deep_water_energy_measures(cgrid, convert(FT, gravity), FT)
-    kfo = _weighted_spectral_sum(N, measures)
-    return _slab_field(kfo, physical_grid(N))
-end
+Return a `Field` for the wave energy per unit area and density, ``∫∫ σ N \\, d²k`` with ``σ = \\sqrt{g κ}``.
+"""
+deep_water_energy_density(N::ProductField; gravitational_acceleration=default_gravitational_acceleration) =
+    spectral_sum(N, deep_water_energy_measures(N, gravitational_acceleration))
 
-function mean_deep_water_group_speed(N::ProductField; gravity=9.81)
-    cgrid = coordinate_grid(N)
-    FT = eltype(N)
-    g = convert(FT, gravity)
-    cg_measures = _deep_water_group_speed_measures(cgrid, g, FT)
-    weights = spectral_cell_measures(cgrid)
-    kfo = _weighted_spectral_ratio(N, cg_measures, weights, zero(FT))
-    return _slab_field(kfo, physical_grid(N))
-end
+"""
+    total_deep_water_energy(N::ProductField; gravitational_acceleration=9.81)
 
-#####
-##### Volume integrals.
-#####
-##### Build a per-cell `density(i, j) * Δx * Δy` Field via
-##### `SpectralAreaIntegrandKernel` and reduce with `sum`. The Field's
-##### `sum` runs on the same architecture as the field data, so this
-##### works on GPU without scalar indexing.
-#####
+Return the horizontal integral of the [`deep_water_energy_density`](@ref).
+"""
+total_deep_water_energy(N::ProductField; gravitational_acceleration=default_gravitational_acceleration) =
+    spectral_area_integral(N, deep_water_energy_measures(N, gravitational_acceleration))
 
-function total_action(N::ProductField)
-    cgrid = coordinate_grid(N)
-    kfo = _spectral_area_integrand_kfo(N, spectral_cell_measures(cgrid))
-    return sum(_slab_field(kfo, physical_grid(N)))
-end
+"""
+    mean_deep_water_group_speed(N::ProductField; gravitational_acceleration=9.81)
 
-function total_deep_water_energy(N::ProductField; gravity=9.81)
-    cgrid = coordinate_grid(N)
-    FT = eltype(N)
-    measures = _deep_water_energy_measures(cgrid, convert(FT, gravity), FT)
-    kfo = _spectral_area_integrand_kfo(N, measures)
-    return sum(_slab_field(kfo, physical_grid(N)))
+Return a `Field` for the action-weighted mean of the deep-water group speed ``\\sqrt{g / κ} / 2``.
+"""
+function mean_deep_water_group_speed(N::ProductField; gravitational_acceleration=default_gravitational_acceleration)
+    g = gravitational_acceleration
+    measures = spectral_table((grid, m, n) -> deep_water_group_speed_measure(grid, m, n, g), N.spectral_grid, eltype(N))
+    return spectral_ratio(N, measures, spectral_cell_measures(N.spectral_grid))
 end
