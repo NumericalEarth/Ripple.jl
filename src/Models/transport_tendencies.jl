@@ -98,11 +98,15 @@ if `has_stencil`, and first-order upwind otherwise.
 """
 @inline function upwind_face_value(ψ₋₂, ψ₋₁, ψ₀, ψ₊₁, ψ₊₂, ψ₊₃, velocity, has_stencil)
     rightward = velocity >= 0
-    high_order = ifelse(rightward,
-                        weno5_reconstruction(ψ₋₂, ψ₋₁, ψ₀, ψ₊₁, ψ₊₂),
-                        weno5_reconstruction(ψ₊₃, ψ₊₂, ψ₊₁, ψ₀, ψ₋₁))
-    low_order = ifelse(rightward, ψ₀, ψ₊₁)
-    return ifelse(has_stencil, high_order, low_order)
+
+    # The stencil is mirrored for leftward velocities
+    a = ifelse(rightward, ψ₋₂, ψ₊₃)
+    b = ifelse(rightward, ψ₋₁, ψ₊₂)
+    c = ifelse(rightward, ψ₀, ψ₊₁)
+    d = ifelse(rightward, ψ₊₁, ψ₀)
+    e = ifelse(rightward, ψ₊₂, ψ₋₁)
+
+    return ifelse(has_stencil, weno5_reconstruction(a, b, c, d, e), c)
 end
 
 @inline periodic_index(i, N) = mod1(i, N)

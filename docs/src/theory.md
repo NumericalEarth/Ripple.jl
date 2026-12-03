@@ -50,8 +50,26 @@ quadrature.
 
 This action balance organizes Ripple's split between physical transport,
 spectral refraction, and source tendencies. `horizontal_advection` approximates
-the physical flux divergence, `spectral_advection` enables spectral refraction
-for CWCM coupling, and `sources` contributes `S_N`.
+the physical flux divergence, `spectral_advection` enables refraction by
+currents, and `sources` contributes ``S_N``.
+
+## Wave Action
+
+Ripple's wave action is the action per unit area and per unit density of water.
+In terms of the wavenumber spectrum ``\Psi(\boldsymbol{k})`` of the surface
+elevation variance, ``\langle \eta^2 \rangle = \int \Psi \, d^2\boldsymbol{k}``,
+
+```math
+N = \frac{g \Psi}{\sigma} ,
+\qquad \text{so that} \qquad
+H_s = 4 \sqrt{\frac{1}{g} \int \sigma N \, d^2\boldsymbol{k}} ,
+```
+
+and so that the pseudomomentum ``\boldsymbol{p}`` defined below is the Stokes drift
+of the wave field in the limit of weak currents. Diagnostics, initial conditions, and the
+source terms `PressureCorrelationInput`, `LocalSaturationDissipation`,
+`MeanSpectrumWhitecapping`, `DepthLimitedBreaking`, and
+`DiscreteInteractionApproximation` all use this convention.
 
 ## Dispersion And Currents
 
@@ -84,13 +102,23 @@ c_g
   \sqrt{\frac{g \tanh(\kappa d)}{\kappa}} .
 ```
 
-Ripple precomputes the intrinsic group-velocity components per spectral cell
-for the transport kernels. If `depth` varies horizontally, those tables are
-rebuilt from the materialized depth field.
+Ripple precomputes the components of the intrinsic group velocity for each spectral
+cell when the model is built, and for each horizontal cell if `depth` varies horizontally.
+
+Differentiating ``\Omega`` with respect to ``\boldsymbol{k}`` gives the velocity that
+transports wave action in physical space,
+
+```math
+\dot{\boldsymbol{x}} = \nabla_{\boldsymbol{k}} \Omega
+= \left ( c_g + \boldsymbol{k} \cdot \frac{\partial \boldsymbol{U}}{\partial \kappa} \right ) \boldsymbol{e}_\kappa
++ \boldsymbol{U} ,
+```
+
+which includes a contribution from the dependence of the Doppler velocity on wavenumber.
 
 ## Q Projection And Pseudomomentum
 
-The CWCM coupling follows the vertical structure emphasized by
+The coupling of waves and currents follows the vertical structure emphasized by
 [VannesteYoung2026](@citet). For finite depth, Ripple uses the normalized
 kernel
 
@@ -124,7 +152,7 @@ Wave pseudomomentum is represented as a Q-projected spectral moment,
 In code, the spectral integral is a finite-volume sum over the model's spectral
 cells. `PrescribedVelocities` supplies `uᴸ` externally; `PseudomomentumVelocities`
 uses the model action to refresh a self-coupled pseudomomentum velocity before
-each CWCM tendency evaluation.
+each tendency evaluation.
 
 ## Refraction
 
@@ -164,9 +192,6 @@ and
   \boldsymbol{e}_{\kappa}\right].
 ```
 
-The fused CWCM kernel advects action in physical space and spectral space in a
-single pass using these current-gradient velocities.
-
 In component form, with ``c = \cos\phi`` and ``s = \sin\phi``,
 
 ```math
@@ -188,13 +213,17 @@ and
 - c^2 U_{x,y}.
 ```
 
-These are the quantities read by the fused refraction kernel.
+In polar coordinates the conservative form of spectral transport is
 
-The full continuum equation also includes bathymetric refraction through
-``\nabla_{\boldsymbol{x}}\sigma(\kappa, d)``. Ripple currently uses `depth` for
-intrinsic dispersion, automatic Q-grid construction, and Q projection. A
-complete conservative bathymetric refraction term is not yet part of the
-spectral-refraction kernel.
+```math
+\nabla_{\boldsymbol{k}} \cdot (\dot{\boldsymbol{k}} N)
+= \frac{1}{\kappa} \frac{\partial}{\partial \kappa} \left ( \kappa \dot{\kappa} N \right )
++ \frac{\partial}{\partial \phi} \left ( \dot{\phi} N \right ) .
+```
+
+The full continuum equation also includes refraction by bathymetry through
+``\nabla_{\boldsymbol{x}}\sigma(\kappa, d)``. Ripple uses `depth` for the group velocity and the
+Q-transform, but does not yet include refraction by bathymetry.
 
 ## Source Terms
 
@@ -212,127 +241,49 @@ of source-term physics explicit in user code.
 
 ## Numerical Implementation
 
-Ripple discretizes the action balance as a method-of-lines finite-volume model
-on the product of a horizontal Oceananigans grid and a spectral grid. The stored
-unknown is the cell average
+Ripple discretizes the action balance with the method of lines and finite volumes
+on the product of the horizontal cells of an Oceananigans grid and the cells of a spectral grid.
+The unknowns are averages of ``N`` over both the physical cell and the spectral cell, where
+the measure of a polar spectral cell, ``\tfrac{1}{2} (\kappa_{m+1/2}^2 - \kappa_{m-1/2}^2) \Delta \phi_n``,
+is exact. Spectral integrals, such as the moments in the diagnostics, are sums of cell averages times cell measures.
 
-```math
-\bar{N}_{ijmn}(t)
-= \frac{1}{|\mathcal{V}_{ij}|\,|\mathcal{C}_{mn}|}
-  \int_{\mathcal{V}_{ij}}
-  \int_{\mathcal{C}_{mn}}
-  N(x, y, \boldsymbol{k}, t)\,
-  d^2\boldsymbol{k}\, dx\,dy ,
-```
+`model.action` is a [`ProductField`](@ref), indexed with `N[i, j, m, n]`.
+Each spectral cell `(m, n)` is a horizontal slab that [`physical_field`](@ref)
+wraps in an Oceananigans `Field`.
 
-where ``\mathcal{V}_{ij}`` is the horizontal physical cell and
-``\mathcal{C}_{mn}`` is the spectral control volume. For polar coordinates,
-``|\mathcal{C}_{mn}|`` includes the Jacobian ``\kappa``. The same measures are
-used by diagnostics, source terms, and Q-projected pseudomomentum integrals; see
-[Finite-Volume Integration](@ref) for the standalone integration conventions.
+### Tendencies
 
-In code, `model.action` stores ``\bar{N}_{ijmn}`` in a `WaveActionField`.
-The backing array is a contiguous product-field storage with horizontal halo
-cells, one physical vertical slab for wave action, and the spectral dimensions
-``(\kappa, \phi)``. `physical_field(model.action, m, n)` reconstructs an
-Oceananigans `Field` view for one spectral bin when a per-bin operation needs
-Oceananigans tracer machinery. The matching `model.tendencies` field stores the
-semi-discrete right-hand side
+One kernel computes the tendency of every cell ``(i, j, m, n)``, as the sum of
 
-```math
-\frac{d\bar{N}_{ijmn}}{dt}
-= \mathcal{T}^{x,y}_{ijmn}
- + \mathcal{T}^{\kappa,\phi}_{ijmn}
- + \bar{S}_{ijmn}.
-```
+1. *Transport in physical space*, ``-\nabla_{\boldsymbol{x}} \cdot (\dot{\boldsymbol{x}} N)``, in flux form with the
+   Oceananigans advection scheme `horizontal_advection`. Each spectral cell is advected like a tracer
+   with the velocity ``\dot{\boldsymbol{x}}`` interpolated to cell faces. Any Oceananigans scheme and any
+   horizontal topology may be used; halos of bounded directions have zero gradient, so that waves
+   leave through boundaries.
+2. *Refraction*, in the flux form above, when the model has `velocities` and `spectral_advection = WENO()`.
+   Wave action at the faces of spectral cells is reconstructed with fifth-order WENO, and with first-order
+   upwinding near the ends of the wavenumber coordinate, through which there is no flux.
+   The reconstruction assumes uniform spacing in index space, so it is formally fifth-order only for
+   uniformly-spaced ``\kappa``.
+3. *Sources*: each source term returns a production and a damping rate, ``S = P - \lambda N``.
 
-### Tendency Assembly
+Because transport and refraction are in flux form, they conserve the total action exactly.
 
-Without current coupling, Ripple either loops over spectral bins and delegates
-physical transport to Oceananigans tracer advection, or uses a fused intrinsic
-transport kernel for the common multi-bin `WENO()` case on periodic horizontal
-grids. The per-bin path is the most general path and supports the configured
-`horizontal_advection` scheme. The fused intrinsic path reads the product-field
-backing directly and applies fifth-order WENO in ``x`` and ``y`` with the
-cell-averaged intrinsic group velocity for each spectral bin. Source tendencies
-are added after transport.
+### Time stepping
 
-With CWCM coupling and `spectral_advection !== nothing`, Ripple uses a fused
-KernelAbstractions kernel over ``(i, j, m, n)``. This kernel computes the
-Doppler-shifted physical transport velocity
+`time_step!(model, Δt)` advances the wave action with `:ForwardEuler`, `:AB2` (second-order Adams-Bashforth),
+`:RK3` (the third-order strong-stability-preserving Runge-Kutta scheme of Shu and Osher), or
+`:SemiImplicitEuler`, which treats the damping rate ``\lambda`` of the sources implicitly.
+Every stage clips the wave action to be nonnegative, which does not conserve action
+where the advection scheme undershoots. The clock advances once per time step, so time-dependent
+sources are evaluated at the beginning of the step.
 
-```math
-\dot{\boldsymbol{x}}
-= c_g \boldsymbol{e}_{\kappa}
-  + \boldsymbol{U}(\boldsymbol{x}, \kappa, t)
-```
+### Limitations
 
-and the current-gradient spectral velocities ``\dot{\kappa}`` and
-``\dot{\phi}`` described above. It then applies fifth-order WENO to the
-physical and spectral advection terms in one pass through memory. In this mode,
-the fused kernel handles physical transport too, so `horizontal_advection` is
-ignored. The ``\kappa`` domain has no flux through the two outer faces, while
-``\phi`` and the currently implemented CWCM horizontal stencils are periodic.
-
-The no-coupling fused intrinsic kernel and the CWCM fused refraction kernel are
-written as explicit KernelAbstractions kernels so the same implementation can
-run on CPU and GPU architectures. They operate on `flat_data` and cache
-wavenumber-dependent tables lazily on the model or coupling object.
-
-### Depth, Q Grids, And Coupling Caches
-
-The model-level `depth` kwarg controls intrinsic dispersion and group velocity.
-`InfiniteDepth()` selects ``\sigma^2 = g\kappa``. A positive number is
-materialized as an Oceananigans `ConstantField`, and a function or
-Oceananigans `Field` is materialized on the horizontal wave grid. Raw arrays
-are deliberately excluded from the public `depth` interface.
-
-The Q transform needs a resolved vertical grid even when the wave-action grid is
-vertically `Flat`. For prescribed velocity `Field`s, Ripple uses the fields'
-grid as the Q grid. If prescribed velocities are arrays, or if
-`PseudomomentumVelocities()` is used on a Flat wave grid, Ripple can build an
-automatic stretched Q grid from finite model `depth`. When `depth` is
-`InfiniteDepth()` but velocity fields live on a finite-depth grid, the
-intrinsic waves use the deep-water dispersion relation while the Q projection
-depth is derived from the velocity grid, including local bottom height on an
-`ImmersedBoundaryGrid`.
-
-`PrescribedVelocities` caches the Q-projected Doppler velocity
-``\boldsymbol{U}(\boldsymbol{x}, \kappa, t)`` and its ``\kappa`` derivative.
-`PseudomomentumVelocities` builds the Lagrangian-mean velocity from
-`model.action`; before each CWCM tendency evaluation, the coupling refreshes
-the pseudomomentum fields and the Doppler-velocity caches. In pseudomomentum
-mode, Ripple precomputes vertical overlap tables for each source and target
-wavenumber ring so repeated Q-projected spectral moments do not rebuild the
-same vertical integrals.
-
-### Time Integration And Smoothing
-
-`time_step!(model, Δt)` advances the semi-discrete ODE with the selected
-time-stepper: forward Euler, semi-implicit Euler for split source damping, AB2,
-SSP-RK3, or low-storage RK3. Each explicit update kernel clamps action to
-``\bar{N} \ge 0`` after a stage update. This clamp prevents negative action
-values produced by high-order advection or explicit source updates from
-propagating to diagnostics and subsequent stages; it is not a replacement for a
-positivity-preserving flux scheme.
-
-Propagation smoothing is applied as a fractional step after each completed
-model time step, not after every RK substage. This ordering matches the
-interpretation of Tolman's GSE smoothing as a post-propagation spatial average
-over the distance traveled during ``\Delta t``.
-
-### Current Limitations
-
-The implemented CWCM spectral refraction is the current-gradient part of
-``-\nabla_{\boldsymbol{x}}\Omega``. The continuum finite-depth Hamiltonian also
-contains bathymetric refraction from ``\nabla_{\boldsymbol{x}}\sigma(\kappa,d)``.
-Ripple uses `depth` for dispersion, group-velocity tables, Q-grid construction,
-and Q projection, but a complete conservative bathymetric refraction flux is
-still future work.
-
-The fused WENO kernels currently assume uniform horizontal grid spacing. The
-generic per-bin path should be preferred when a run needs boundary handling or
-advection behavior outside the assumptions of the fused kernels.
+- Refraction by bathymetry is not included.
+- Refraction by currents requires a `PolarWaveVectorGrid`.
+- The velocities of `PrescribedVelocities` are interpolated to cell centers before the Q-transform,
+  and the Doppler velocity is interpolated back to cell faces for transport.
 
 ## Garden-Sprinkler-Effect Smoothing
 
@@ -356,17 +307,3 @@ velocities, while `L_n` smooths across the beam using the directional bin width.
 The default `αs = αn = 0.5` matches the discrete-bin extent used for the
 idealized estimate in [Tolman2002](@citet). Larger values suppress GSE more
 strongly but also smear physically sharp gradients.
-
-## Implementation Map
-
-- `model.action` stores finite-volume wave-action averages.
-- `model.tendencies` stores the semi-discrete right-hand side.
-- `horizontal_advection` applies Oceananigans tracer advection to physical
-  transport.
-- `spectral_advection` enables the fused CWCM spectral-refraction kernel.
-- `velocities` chooses no coupling, prescribed Lagrangian velocities, or
-  pseudomomentum velocities.
-- `depth` chooses deep-water or finite-depth intrinsic dispersion and Q
-  projection.
-- `propagation_smoothing=SpatialAveraging(...)` applies the Tolman GSE
-  alleviation step after each model time step.

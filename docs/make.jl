@@ -2,51 +2,66 @@ using Documenter
 using DocumenterCitations
 using Literate
 using CairoMakie
+using Oceananigans
 using Ripple
 
 CairoMakie.activate!(type = "png")
 
-const DOCS_ROOT = @__DIR__
-const REPO_ROOT = normpath(joinpath(DOCS_ROOT, ".."))
-const RIPPLE_REMOTE = Documenter.Remotes.GitHub("NumericalEarth", "Ripple.jl")
-include(joinpath(DOCS_ROOT, "generate.jl"))
-generate_documentation_sources!(DOCS_ROOT)
+#####
+##### Generate examples
+#####
 
-bib = CitationBibliography(joinpath(DOCS_ROOT, "src", "refs.bib"), style=:authoryear)
+const examples_directory = joinpath(@__DIR__, "..", "examples")
+const output_directory = joinpath(@__DIR__, "src", "literated")
 
-makedocs(;
-    modules = [Ripple],
-    sitename = "Ripple.jl",
-    authors = "Ripple.jl contributors",
-    remotes = Dict(REPO_ROOT => (RIPPLE_REMOTE, "main")),
-    format = Documenter.HTML(;
-        canonical = "https://NumericalEarth.github.io/RippleDocumentation/stable/",
-        edit_link = "main",
-        prettyurls = get(ENV, "CI", "false") == "true",
-        assets = String["assets/citations.css"],
-        # Literate-generated example pages inline base64 figures (and
-        # produce multi-megabyte HTML for the vortex animation), so bump
-        # the size threshold well above Documenter's default 200 KiB cap.
-        size_threshold_warn  = 2_000_000,
-        size_threshold       = 5_000_000,
-    ),
-    pages = [
-        "Home" => "index.md",
-        "Notation" => "notation.md",
-        "Theory and Numerics" => "theory.md",
-        "Model API" => "model_api.md",
-        "Finite-Volume Integration" => "finite_volume_integration.md",
-        "API Reference" => "api_reference.md",
-        "Examples" => generated_example_pages(),
-        "References" => "references.md",
-    ],
-    checkdocs = :none,
-    plugins = [bib],
-)
+examples = [
+    "Dispersion of a wave packet" => "wave_packet_dispersion",
+    "Refraction by a sheared current" => "refraction_by_shear",
+    "Swell crossing an ocean eddy" => "vortex_refraction",
+    "Growth of waves under a steady wind" => "duration_limited_growth",
+    "The garden sprinkler effect" => "garden_sprinkler",
+    "Waves under a translating hurricane" => "translating_hurricane",
+]
 
-deploydocs(;
-    repo = "github.com/NumericalEarth/Ripple.jl.git",
-    deploy_repo = "github.com/NumericalEarth/RippleDocumentation.git",
-    devbranch = "main",
-    push_preview = true,
-)
+for (title, name) in examples
+    filepath = joinpath(examples_directory, name * ".jl")
+    Literate.markdown(filepath, output_directory; flavor = Literate.DocumenterFlavor(), execute = true)
+end
+
+example_pages = [title => joinpath("literated", name * ".md") for (title, name) in examples]
+
+#####
+##### Build and deploy docs
+#####
+
+bibliography = CitationBibliography(joinpath(@__DIR__, "src", "refs.bib"), style = :authoryear)
+
+format = Documenter.HTML(canonical = "https://NumericalEarth.github.io/RippleDocumentation/dev/",
+                         prettyurls = get(ENV, "CI", "false") == "true",
+                         assets = ["assets/citations.css"],
+                         size_threshold = nothing)
+
+pages = [
+    "Home" => "index.md",
+    "Notation" => "notation.md",
+    "Theory" => "theory.md",
+    "Building models" => "model.md",
+    "Examples" => vcat("Overview" => "examples.md", example_pages),
+    "Library" => "api_reference.md",
+    "References" => "references.md",
+]
+
+makedocs(; sitename = "Ripple.jl",
+           authors = "Ripple.jl contributors",
+           modules = [Ripple],
+           format,
+           pages,
+           plugins = [bibliography],
+           doctest = true,
+           checkdocs = :exports,
+           warnonly = false)
+
+deploydocs(repo = "github.com/NumericalEarth/Ripple.jl.git",
+           deploy_repo = "github.com/NumericalEarth/RippleDocumentation.git",
+           devbranch = "main",
+           push_preview = true)

@@ -1,49 +1,29 @@
-# Contributing To Ripple.jl
+# Contributing to Ripple.jl
 
-Ripple.jl is validation-first. Changes should keep implementation, examples,
-documentation, and audit artifacts aligned.
+Contributions are welcome. Ripple follows the conventions of [Oceananigans](https://github.com/CliMA/Oceananigans.jl)
+and [ColPrac](https://github.com/SciML/ColPrac); `AGENTS.md` summarizes the conventions for code.
 
-## Local Checks
-
-Run the dependency-free suite before opening a pull request:
+## Running the tests
 
 ```bash
-julia --startup-file=no --project=. test/runtests.jl
+julia --project -e 'using Pkg; Pkg.test()'
 ```
 
-To write the audit summary consumed by CI and readiness scripts:
+Tests run on the CPU by default. To run them on a GPU, add CUDA to the test environment and set
+`TEST_ARCHITECTURE=GPU`.
+
+## Building the documentation
 
 ```bash
-RIPPLE_TEST_SUMMARY=default_suite.tsv julia --startup-file=no --project=. test/runtests.jl
+julia --project=docs -e 'using Pkg; Pkg.instantiate()'
+julia --project=docs docs/make.jl
 ```
 
-When publication wiring changes, also run:
+The documentation build runs every script in `examples/`, which produce the figures and movies
+in the documentation. Do not commit figures, movies, or simulation output.
 
-```bash
-julia --startup-file=no --project=. scripts/validation/check_publication_readiness.jl publication_readiness.tsv
-julia --startup-file=no --project=. scripts/validation/write_goal_completion_checklist.jl goal_completion_checklist.tsv --default-suite-summary default_suite.tsv
-```
+## Pull requests
 
-## Design Rules
-
-- Treat spectral values as finite-volume cell averages. Do not replace exact
-  spectral cell integration with midpoint quadrature.
-- Use Oceananigans/Breeze-style absent-component semantics:
-  `horizontal_advection=nothing`, `spectral_advection=nothing`,
-  `sources=nothing`, and `coupling=nothing`.
-- Keep optional runtimes behind weak dependencies, extension files, or smoke
-  scripts. The default suite must remain self-contained.
-- Add or update validation cases when behavior changes.
-- Keep examples runnable in `RIPPLE_EXAMPLE_MODE=small`.
-
-## Optional Gates
-
-Oceananigans, CUDA, Metal, and external model comparisons are validated by
-optional gates on provisioned machines:
-
-```bash
-julia --startup-file=no --project=. scripts/validation/run_available_optional_gates.jl --require-all optional_gate_outputs
-```
-
-The manual `Optional Runtime Gates` workflow collects the corresponding
-readiness, publication, and goal-completion audit artifacts.
+- Add tests for new features, preferably against analytical solutions or conservation laws.
+- Add or update docstrings and documentation for changes to the user interface.
+- Keep pull requests focused on one concern.
