@@ -108,7 +108,7 @@ points = [Point2f(xᵢ, yⱼ) for xᵢ in arrow_x, yⱼ in arrow_y]
 
 fig = Figure(size=(900, 560))
 ax = Axis(fig[1, 1]; xlabel="x (km)", ylabel="y (km)", aspect=DataAspect(), title)
-hm = heatmap!(ax, x, y, Hsₙ, colormap=:turbo, colorrange=(0, 12))
+hm = heatmap!(ax, x, y, Hsₙ, colormap=:turbo, colorrange=(0, 5))
 Colorbar(fig[1, 2], hm)
 arrows2d!(ax, vec(points), @lift(vec($directions)), lengthscale=60, color=(:white, 0.8))
 lines!(ax, @lift(track_x[1:$n]), @lift(track_y[1:$n]), color=:black, linewidth=2)

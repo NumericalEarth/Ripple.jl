@@ -81,7 +81,7 @@ action = [FieldTimeSeries("wave_packet_dispersion.jld2", "N$m") for m in 1:Nκ]
 
 times = m₀.times
 x = xnodes(m₀) ./ 1kilometer
-hours = times ./ 1hour
+elapsed_hours = times ./ 1hour
 nothing #hide
 
 # A Hovmöller diagram of the wave action shows the packet fanning out between the rays
@@ -92,11 +92,11 @@ group_speed(κ) = sqrt(g / κ) / 2
 
 fig = Figure(size=(800, 450))
 ax = Axis(fig[1, 1], xlabel="x (km)", ylabel="Time (hours)", title="Wave action per unit area, m₀(x, t)")
-hm = heatmap!(ax, x, hours, interior(m₀, :, 1, 1, :), colormap=:dense)
+hm = heatmap!(ax, x, elapsed_hours, interior(m₀, :, 1, 1, :), colormap=:dense)
 Colorbar(fig[1, 2], hm, label="m₀")
 
 for (speed, label) in ((group_speed(first(κ)), "fastest waves"), (group_speed(last(κ)), "slowest waves"))
-    lines!(ax, (x₀ .+ speed .* times) ./ 1kilometer, hours; linestyle=:dash, linewidth=2, label)
+    lines!(ax, (x₀ .+ speed .* times) ./ 1kilometer, elapsed_hours; linestyle=:dash, linewidth=2, label)
 end
 
 xlims!(ax, 0, Lx / 1kilometer)
@@ -119,8 +119,8 @@ predicted = [clamp(g * t^2 / 4D^2, first(κ), last(κ)) for t in times]
 
 fig = Figure(size=(800, 350))
 ax = Axis(fig[1, 1], xlabel="Time (hours)", ylabel="Wavenumber (rad m⁻¹)", title="Waves observed at x = 600 km")
-lines!(ax, hours[present], observed[present], linewidth=3, label="Root-mean-square wavenumber")
-lines!(ax, hours, predicted, linestyle=:dash, color=:black, label="g t² / 4 D²")
+lines!(ax, elapsed_hours[present], observed[present], linewidth=3, label="Root-mean-square wavenumber")
+lines!(ax, elapsed_hours, predicted, linestyle=:dash, color=:black, label="g t² / 4 D²")
 axislegend(ax, position=:rb)
 save("wave_packet_observer.png", fig)
 nothing #hide

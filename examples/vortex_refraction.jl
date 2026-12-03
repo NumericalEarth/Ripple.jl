@@ -64,8 +64,9 @@ set!(model, N=swell)
 # ## Simulation
 #
 # Swell with a peak period of 10 s travels at 8 m s⁻¹, and crosses the eddy in less than two hours.
+# We stop before the swell that has crossed the eddy re-enters the periodic domain and reaches the eddy again.
 
-simulation = Simulation(model, Δt=1minute, stop_time=10hours)
+simulation = Simulation(model, Δt=1minute, stop_time=5hours)
 
 Hs = significant_wave_height(model.action)
 φ̄ = mean_direction(model.action)

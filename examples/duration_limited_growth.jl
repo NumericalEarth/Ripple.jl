@@ -93,15 +93,15 @@ run!(simulation)
 
 Hs = FieldTimeSeries("duration_limited_growth.jld2", "Hs")
 Tp = FieldTimeSeries("duration_limited_growth.jld2", "Tp")
-hours = Hs.times ./ 1hour
+elapsed_hours = Hs.times ./ 1hour
 g = model.gravitational_acceleration
 
 fig = Figure(size=(900, 380))
 ax_h = Axis(fig[1, 1], xlabel="Time (hours)", ylabel="Significant wave height (m)")
 ax_t = Axis(fig[1, 2], xlabel="Time (hours)", ylabel="Peak period (s)")
-lines!(ax_h, hours, interior(Hs, 1, 1, 1, :), linewidth=3, label="Ripple")
+lines!(ax_h, elapsed_hours, interior(Hs, 1, 1, 1, :), linewidth=3, label="Ripple")
 hlines!(ax_h, 0.0246 * wind_speed^2, color=:black, linestyle=:dash, label="Fully developed")
-lines!(ax_t, hours, interior(Tp, 1, 1, 1, :), linewidth=3)
+lines!(ax_t, elapsed_hours, interior(Tp, 1, 1, 1, :), linewidth=3)
 hlines!(ax_t, 7.7 * wind_speed / g, color=:black, linestyle=:dash)
 axislegend(ax_h, position=:rb)
 save("duration_limited_growth.png", fig)
