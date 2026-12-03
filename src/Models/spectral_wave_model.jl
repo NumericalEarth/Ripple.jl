@@ -206,29 +206,41 @@ function computed_source_state(source, model::SpectralWaveModel)
     return state
 end
 
+# Source terms are evaluated pointwise on the CPU, with copies of the state and fields of `model`
+function host_source_arguments(source, model)
+    state = computed_source_state(source, model)
+    return adapt(Array, state), adapt(Array, wave_fields(model))
+end
+
 """
     source_tendency(source, model::SpectralWaveModel, i, j, m, n)
 
 Return the tendency of wave action due to `source` for the current state of `model`.
 """
-source_tendency(source, model::SpectralWaveModel, i, j, m, n) =
-    source_tendency(source, computed_source_state(source, model), wave_fields(model), i, j, m, n)
+function source_tendency(source, model::SpectralWaveModel, i, j, m, n)
+    state, fields = host_source_arguments(source, model)
+    return source_tendency(source, state, fields, i, j, m, n)
+end
 
 """
     source_split(source, model::SpectralWaveModel, i, j, m, n)
 
 Return the production and damping rate of `source` for the current state of `model`.
 """
-source_split(source, model::SpectralWaveModel, i, j, m, n) =
-    source_split(source, computed_source_state(source, model), wave_fields(model), i, j, m, n)
+function source_split(source, model::SpectralWaveModel, i, j, m, n)
+    state, fields = host_source_arguments(source, model)
+    return source_split(source, state, fields, i, j, m, n)
+end
 
 """
     implicit_source_rate(source, model::SpectralWaveModel, i, j, m, n)
 
 Return the implicitly-treated damping rate of `source` for the current state of `model`.
 """
-implicit_source_rate(source, model::SpectralWaveModel, i, j, m, n) =
-    implicit_source_rate(source, computed_source_state(source, model), wave_fields(model), i, j, m, n)
+function implicit_source_rate(source, model::SpectralWaveModel, i, j, m, n)
+    state, fields = host_source_arguments(source, model)
+    return implicit_source_rate(source, state, fields, i, j, m, n)
+end
 
 #####
 ##### Show
