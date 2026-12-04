@@ -285,7 +285,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         spectrum = JONSWAPSpectrum(Hs=3, Tp=8, spread=0.5)
         model = source_model(dia, spectral_grid, spectrum)
 
-        transfer = Array(Ripple.computed_source_state(model.sources, model))[1, 1, :, :]
+        transfer = Array(Ripple.computed_source_state(model.sources, model).transfer)[1, 1, :, :]
         weights = host(spectral_cell_measures(spectral_grid))
         κ = cpu_grid.κ
         σ = sqrt.(g .* κ)
@@ -305,11 +305,11 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
 
         # The interactions are cubic in the wave action
         doubled = source_model(dia, spectral_grid, 2 .* host(model.action))
-        doubled_transfer = Array(Ripple.computed_source_state(doubled.sources, doubled))[1, 1, :, :]
+        doubled_transfer = Array(Ripple.computed_source_state(doubled.sources, doubled).transfer)[1, 1, :, :]
         @test doubled_transfer ≈ 8 .* transfer
 
         still = source_model(dia, spectral_grid, 0)
-        @test all(Array(Ripple.computed_source_state(still.sources, still)) .== 0)
+        @test all(Array(Ripple.computed_source_state(still.sources, still).transfer) .== 0)
 
         # Gains are production, and losses are damping
         m, n = Tuple(argmax(transfer))

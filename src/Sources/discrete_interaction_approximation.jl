@@ -58,7 +58,27 @@ DiscreteInteractionApproximation() = DiscreteInteractionApproximation(SymmetricQ
 with_float_type(FT, s::SymmetricQuadruplet) =
     SymmetricQuadruplet(ntuple(i -> convert(FT, getfield(s, i)), fieldcount(typeof(s)))...)
 
-function source_state(::DiscreteInteractionApproximation, grid, spectral_grid, FT)
+"""
+    QuadrupletTransfer
+
+State of the [`DiscreteInteractionApproximation`](@ref): the `transfer` of wave action at each physical and
+spectral cell, the `interactions` ``δS`` of the two mirror-image quadruplets centered on each cell, and two
+tables that depend only on the spectral grid. The `stencils` hold the four spectral cells that surround each
+outer wave of the quadruplets centered on each spectral cell, with their bilinear weights. The `gather` table
+inverts the `stencils`: it lists, for each spectral cell, the quadruplets whose outer waves are interpolated
+from that cell, so that the transfer is gathered from the interactions without atomic updates.
+"""
+struct QuadrupletTransfer{T, I, S, G}
+    transfer :: T
+    interactions :: I
+    stencils :: S
+    gather :: G
+end
+
+Adapt.adapt_structure(to, q::QuadrupletTransfer) =
+    QuadrupletTransfer(adapt(to, q.transfer), adapt(to, q.interactions), adapt(to, q.stencils), adapt(to, q.gather))
+
+function source_state(s::DiscreteInteractionApproximation, grid, spectral_grid, FT)
     spectral_grid isa FrequencyDirectionGrid ||
         throw(ArgumentError("DiscreteInteractionApproximation requires a FrequencyDirectionGrid"))
 
@@ -69,16 +89,24 @@ function source_state(::DiscreteInteractionApproximation, grid, spectral_grid, F
         throw(ArgumentError("DiscreteInteractionApproximation requires geometrically-spaced frequencies " *
                             "and uniformly-spaced directions"))
 
+    arch = architecture(grid)
     Nx, Ny, _ = size(grid)
     Nf, Nφ = coordinate_size(spectral_grid)
-    return zeros(architecture(grid), FT, Nx, Ny, Nf, Nφ)
+    transfer = zeros(arch, FT, Nx, Ny, Nf, Nφ)
+    interactions = zeros(arch, FT, Nx, Ny, Nf, Nφ, 2)
+    stencils = quadruplet_stencils(s.method, grid, spectral_grid, FT)
+    gather = quadruplet_gather_table(stencils, arch)
+
+    return QuadrupletTransfer(transfer, interactions, stencils, gather)
 end
 
-function compute_source_state!(transfer, s::DiscreteInteractionApproximation, fields)
+function compute_source_state!(state::QuadrupletTransfer, s::DiscreteInteractionApproximation, fields)
     grid = fields.grid
-    fill!(transfer, 0)
-    launch!(architecture(grid), grid, size(transfer), _compute_quadruplet_transfer!,
-            transfer, fields.action.data, fields.spectral_grid, s.method)
+    arch = architecture(grid)
+    launch!(arch, grid, size(state.transfer), _compute_quadruplet_interactions!,
+            state.interactions, fields.action.data, s.method, state.stencils)
+    launch!(arch, grid, size(state.transfer), _gather_quadruplet_transfer!,
+            state.transfer, state.interactions, state.stencils, state.gather)
     return nothing
 end
 
@@ -120,79 +148,201 @@ Return whether the angular frequency `σ` lies within the frequencies of `grid`,
     return in_range, (m₁, m₂, n₁, n₂), weights
 end
 
-@inline function interpolate_energy(N, i, j, grid, (m₁, m₂, n₁, n₂), (w₁₁, w₂₁, w₁₂, w₂₂), g)
-    E₁ = energy_per_action(deep_water_frequency(grid, m₁, g), g)
-    E₂ = energy_per_action(deep_water_frequency(grid, m₂, g), g)
+# The bilinear interpolation of the variance spectrum E = (energy per action) × N from the four cells
+# `(m₁, m₂, n₁, n₂)`, given the products of the bilinear weights and the energy per action of each cell
+@inline function interpolate_energy(N, i, j, (m₁, m₂, n₁, n₂), (a₁₁, a₂₁, a₁₂, a₂₂))
     Z = zero(eltype(N))
-    return @inbounds w₁₁ * E₁ * max(N[i, j, 1, m₁, n₁], Z) +
-                     w₂₁ * E₂ * max(N[i, j, 1, m₂, n₁], Z) +
-                     w₁₂ * E₁ * max(N[i, j, 1, m₁, n₂], Z) +
-                     w₂₂ * E₂ * max(N[i, j, 1, m₂, n₂], Z)
+    return @inbounds a₁₁ * max(N[i, j, 1, m₁, n₁], Z) +
+                     a₂₁ * max(N[i, j, 1, m₂, n₁], Z) +
+                     a₁₂ * max(N[i, j, 1, m₁, n₂], Z) +
+                     a₂₂ * max(N[i, j, 1, m₂, n₂], Z)
 end
 
-@inline function distribute_transfer!(transfer, i, j, grid, (m₁, m₂, n₁, n₂), (w₁₁, w₂₁, w₁₂, w₂₂), δS, g)
+#####
+##### Tables of the quadruplet stencils, which depend only on the spectral grid
+#####
+
+# The outer waves of the quadruplet `k` centered on the spectral cell (m, n), with mirror = 1 for k = 1 and
+# mirror = -1 for k = 2: `side` 1 is the wave with frequency (1 + λ)σ and direction φ + mirror Δφ₊, and `side` 2
+# is the wave with frequency (1 - λ)σ and direction φ - mirror Δφ₋. Each outer wave is interpolated from the four
+# `cells` with the bilinear `weights`; the `weighted_energies` are the weights times the energy per action of
+# each cell. The `energies` per action and the `rates` C g⁻⁴ f¹¹ depend only on the frequency.
+# The tables are computed on the architecture of `grid` with the same arithmetic as the interaction kernel.
+function quadruplet_stencils(quadruplet, grid, spectral_grid, FT)
+    arch = architecture(grid)
+    Nf, Nφ = coordinate_size(spectral_grid)
+    in_range = zeros(arch, Bool, Nf, Nφ, 2, 2)
+    cells = zeros(arch, Int32, Nf, Nφ, 2, 2, 4)
+    weights = zeros(arch, FT, Nf, Nφ, 2, 2, 4)
+    weighted_energies = zeros(arch, FT, Nf, Nφ, 2, 2, 4)
+    energies = zeros(arch, FT, Nf)
+    rates = zeros(arch, FT, Nf)
+    stencils = (; in_range, cells, weights, weighted_energies, energies, rates)
+    launch!(arch, grid, (Nf, Nφ), _compute_quadruplet_stencils!, stencils, spectral_grid, quadruplet)
+    return stencils
+end
+
+@kernel function _compute_quadruplet_stencils!(stencils, grid, quadruplet)
+    m, n = @index(Global, NTuple)
+
+    g = quadruplet.gravitational_acceleration
+    λ = quadruplet.frequency_offset
+    FT = eltype(stencils.weights)
+    π_FT = convert(FT, π)
+    σ = deep_water_frequency(grid, m, g)
+    @inbounds φ = grid.φ[n]
+
+    if n == 1
+        f = σ / 2π_FT
+        coefficient = quadruplet.coefficient / g^4
+        @inbounds stencils.energies[m] = energy_per_action(σ, g)
+        @inbounds stencils.rates[m] = coefficient * f^11
+    end
+
+    for (k, mirror) in ((1, 1), (2, -1))
+        φ⁺ = φ + mirror * quadruplet.direction_offset_plus
+        φ⁻ = φ - mirror * quadruplet.direction_offset_minus
+        stencil⁺ = bilinear_spectral_stencil(grid, (1 + λ) * σ, φ⁺, g)
+        stencil⁻ = bilinear_spectral_stencil(grid, (1 - λ) * σ, φ⁻, g)
+        store_stencil!(stencils, grid, g, m, n, k, 1, stencil⁺...)
+        store_stencil!(stencils, grid, g, m, n, k, 2, stencil⁻...)
+    end
+end
+
+@inline function store_stencil!(stencils, grid, g, m, n, k, side, in_range, cells, weights)
+    m₁, m₂, _, _ = cells
     E₁ = energy_per_action(deep_water_frequency(grid, m₁, g), g)
     E₂ = energy_per_action(deep_water_frequency(grid, m₂, g), g)
+    energies = (E₁, E₂, E₁, E₂)
+
     @inbounds begin
-        @atomic transfer[i, j, m₁, n₁] += w₁₁ * δS / E₁
-        @atomic transfer[i, j, m₂, n₁] += w₂₁ * δS / E₂
-        @atomic transfer[i, j, m₁, n₂] += w₁₂ * δS / E₁
-        @atomic transfer[i, j, m₂, n₂] += w₂₂ * δS / E₂
+        stencils.in_range[m, n, k, side] = in_range
+        for c in 1:4
+            stencils.cells[m, n, k, side, c] = cells[c]
+            stencils.weights[m, n, k, side, c] = weights[c]
+            stencils.weighted_energies[m, n, k, side, c] = weights[c] * energies[c]
+        end
     end
     return nothing
 end
 
-# Each (i, j, m, n) is the central wave of two mirror-image quadruplets. The transfer is scattered
-# to the central cell and to the cells that surround the two outer waves, hence the atomic updates.
-@kernel function _compute_quadruplet_transfer!(transfer, N, grid, quadruplet)
+@inline stencil_entries(table, m, n, k, side) =
+    @inbounds (table[m, n, k, side, 1], table[m, n, k, side, 2], table[m, n, k, side, 3], table[m, n, k, side, 4])
+
+# The spectral cell (m, n) of the corner `c` of a stencil with cells (m₁, m₂, n₁, n₂),
+# in the order of the bilinear weights returned by `bilinear_spectral_stencil`
+stencil_corner(cells, m, n, k, side, c) = (cells[m, n, k, side, 1 + (c - 1) % 2], cells[m, n, k, side, 3 + (c - 1) ÷ 2])
+
+# For each spectral cell, the list of the quadruplets (central spectral cell and mirror `k`) whose outer waves
+# are interpolated from that cell, with the bilinear weights of the interpolation
+function quadruplet_gather_table(stencils, arch)
+    in_range = Array(stencils.in_range)
+    cells = Array(stencils.cells)
+    weights = Array(stencils.weights)
+    Nf, Nφ = size(in_range)
+    FT = eltype(weights)
+
+    contributions = [Tuple{Int32, Int32, Int32, FT}[] for _ in 1:Nf, _ in 1:Nφ]
+
+    for n in 1:Nφ, m in 1:Nf, k in 1:2, side in 1:2
+        in_range[m, n, k, side] || continue
+        for c in 1:4
+            target_m, target_n = stencil_corner(cells, m, n, k, side, c)
+            push!(contributions[target_m, target_n], (m, n, k, weights[m, n, k, side, c]))
+        end
+    end
+
+    count = Int32.(length.(contributions))
+    K = max(1, maximum(count))
+    sources = zeros(Int32, Nf, Nφ, 3, K)
+    source_weights = zeros(FT, Nf, Nφ, K)
+
+    for n in 1:Nφ, m in 1:Nf
+        for (c, (source_m, source_n, k, w)) in enumerate(contributions[m, n])
+            sources[m, n, 1, c] = source_m
+            sources[m, n, 2, c] = source_n
+            sources[m, n, 3, c] = k
+            source_weights[m, n, c] = w
+        end
+    end
+
+    return (count = on_architecture(arch, count),
+            sources = on_architecture(arch, sources),
+            weights = on_architecture(arch, source_weights))
+end
+
+#####
+##### Kernels
+#####
+
+# The interaction δS of each of the two mirror-image quadruplets centered on (i, j, m, n). δS vanishes where
+# the wave action is not positive or where both outer waves of the quadruplet are outside the spectral grid.
+@kernel function _compute_quadruplet_interactions!(interactions, N, quadruplet, stencils)
     i, j, m, n = @index(Global, NTuple)
 
-    g = quadruplet.gravitational_acceleration
     λ = quadruplet.frequency_offset
     FT = eltype(N)
-    π_FT = convert(FT, π)
 
     @inbounds Nᵢⱼ = N[i, j, 1, m, n]
-    σ = deep_water_frequency(grid, m, g)
-    @inbounds φ = grid.φ[n]
-    f = σ / 2π_FT
-    E = energy_per_action(σ, g) * Nᵢⱼ
+    @inbounds E = stencils.energies[m] * Nᵢⱼ
+    @inbounds rate = stencils.rates[m]
 
     plus_weight = 1 / (1 + λ)^4
     minus_weight = 1 / (1 - λ)^4
     cross_weight = 2 * plus_weight * minus_weight
-    coefficient = quadruplet.coefficient / g^4
 
-    if Nᵢⱼ > 0
-        for mirror in (1, -1)
-            φ⁺ = φ + mirror * quadruplet.direction_offset_plus
-            φ⁻ = φ - mirror * quadruplet.direction_offset_minus
-            in_range⁺, cells⁺, weights⁺ = bilinear_spectral_stencil(grid, (1 + λ) * σ, φ⁺, g)
-            in_range⁻, cells⁻, weights⁻ = bilinear_spectral_stencil(grid, (1 - λ) * σ, φ⁻, g)
+    for k in 1:2
+        @inbounds in_range⁺ = stencils.in_range[m, n, k, 1]
+        @inbounds in_range⁻ = stencils.in_range[m, n, k, 2]
+        δS = zero(FT)
 
-            if in_range⁺ | in_range⁻
-                E⁺ = ifelse(in_range⁺, interpolate_energy(N, i, j, grid, cells⁺, weights⁺, g), zero(FT))
-                E⁻ = ifelse(in_range⁻, interpolate_energy(N, i, j, grid, cells⁻, weights⁻, g), zero(FT))
+        if (Nᵢⱼ > 0) & (in_range⁺ | in_range⁻)
+            cells⁺ = stencil_entries(stencils.cells, m, n, k, 1)
+            cells⁻ = stencil_entries(stencils.cells, m, n, k, 2)
+            energies⁺ = stencil_entries(stencils.weighted_energies, m, n, k, 1)
+            energies⁻ = stencil_entries(stencils.weighted_energies, m, n, k, 2)
+            E⁺ = ifelse(in_range⁺, interpolate_energy(N, i, j, cells⁺, energies⁺), zero(FT))
+            E⁻ = ifelse(in_range⁻, interpolate_energy(N, i, j, cells⁻, energies⁻), zero(FT))
 
-                interaction = E * (E * (E⁺ * plus_weight + E⁻ * minus_weight) - E⁺ * E⁻ * cross_weight)
-                δS = coefficient * f^11 * interaction
-
-                # The central wave loses half as much when one of the outer waves is outside the grid
-                loss = ifelse(in_range⁺ & in_range⁻, 2δS, δS)
-                @inbounds @atomic transfer[i, j, m, n] -= loss / energy_per_action(σ, g)
-
-                in_range⁺ && distribute_transfer!(transfer, i, j, grid, cells⁺, weights⁺, δS, g)
-                in_range⁻ && distribute_transfer!(transfer, i, j, grid, cells⁻, weights⁻, δS, g)
-            end
+            interaction = E * (E * (E⁺ * plus_weight + E⁻ * minus_weight) - E⁺ * E⁻ * cross_weight)
+            δS = rate * interaction
         end
+
+        @inbounds interactions[i, j, m, n, k] = δS
     end
+end
+
+# Each quadruplet removes 2δS from its central wave, or δS when one of its outer waves is outside the grid,
+# and adds δS to each of its outer waves, distributed among the four cells that surround the outer wave.
+@kernel function _gather_quadruplet_transfer!(transfer, interactions, stencils, gather)
+    i, j, m, n = @index(Global, NTuple)
+
+    @inbounds E = stencils.energies[m]
+    T = zero(eltype(transfer))
+
+    for k in 1:2
+        @inbounds both_in_range = stencils.in_range[m, n, k, 1] & stencils.in_range[m, n, k, 2]
+        @inbounds δS = interactions[i, j, m, n, k]
+        loss = ifelse(both_in_range, 2δS, δS)
+        T -= loss / E
+    end
+
+    @inbounds for c in 1:gather.count[m, n]
+        source_m = gather.sources[m, n, 1, c]
+        source_n = gather.sources[m, n, 2, c]
+        k = gather.sources[m, n, 3, c]
+        w = gather.weights[m, n, c]
+        T += w * interactions[i, j, source_m, source_n, k] / E
+    end
+
+    @inbounds transfer[i, j, m, n] = T
 end
 
 const maximum_transfer_damping_rate = 1
 
-@inline function source_split(::DiscreteInteractionApproximation, transfer, fields, i, j, m, n)
+@inline function source_split(::DiscreteInteractionApproximation, state::QuadrupletTransfer, fields, i, j, m, n)
     FT = eltype(fields.action)
-    @inbounds T = transfer[i, j, m, n]
+    @inbounds T = state.transfer[i, j, m, n]
     @inbounds Nᵢⱼ = fields.action[i, j, m, n]
     damping = min(-T / max(Nᵢⱼ, eps(FT)), convert(FT, maximum_transfer_damping_rate))
     return ifelse(T >= 0, (T, zero(FT)), (zero(FT), damping))
