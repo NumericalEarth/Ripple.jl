@@ -183,18 +183,20 @@ Storage for the fluxes of wave action through the faces of the cells of the prod
 `(Nx+1, Ny, Nξ, Nη)` in `x`, `(Nx, Ny+1, Nξ, Nη)` in `y`, `(Nx, Ny, Nξ+1, Nη)` in `κ`, and `(Nx, Ny, Nξ, Nη+1)`
 in `φ`, together with the `source` of each cell, which the flux limiter needs twice. Fluxes are `nothing`
 in directions without transport. The flux through the face below the cell `(i, j, m, n)` in each direction
-is stored at the index `(i, j, m, n)`.
+is stored at the index `(i, j, m, n)`. `limiting` is set to 1 when any cell needs its fluxes to be limited.
 """
-struct TransportFluxes{X, Y, K, P, S}
+struct TransportFluxes{X, Y, K, P, S, L}
     x :: X
     y :: Y
     κ :: K
     φ :: P
     source :: S
+    limiting :: L
 end
 
 Adapt.adapt_structure(to, F::TransportFluxes) =
-    TransportFluxes(adapt(to, F.x), adapt(to, F.y), adapt(to, F.κ), adapt(to, F.φ), adapt(to, F.source))
+    TransportFluxes(adapt(to, F.x), adapt(to, F.y), adapt(to, F.κ), adapt(to, F.φ), adapt(to, F.source),
+                    adapt(to, F.limiting))
 
 function transport_fluxes(grid, spectral_grid, horizontal_advection, refraction, FT)
     arch = architecture(grid)
@@ -207,7 +209,8 @@ function transport_fluxes(grid, spectral_grid, horizontal_advection, refraction,
     κ = spectral ? zeros(arch, FT, Nx, Ny, Nξ + 1, Nη) : nothing
     φ = spectral ? zeros(arch, FT, Nx, Ny, Nξ, Nη + 1) : nothing
     source = zeros(arch, FT, Nx, Ny, Nξ, Nη)
-    return TransportFluxes(x, y, κ, φ, source)
+    limiting = zeros(arch, Int32, 1)
+    return TransportFluxes(x, y, κ, φ, source, limiting)
 end
 
 #####
@@ -445,10 +448,15 @@ end
     return ifelse(outside, one(rᵢⱼ), rᵢⱼ)
 end
 
-@inline store_limiter!(::Nothing, i, j, m, n, loss, available, limited_fraction) = nothing
+@inline store_limiter!(::Nothing, limiting, i, j, m, n, loss, available, limited_fraction) = nothing
 
-@inline function store_limiter!(r, i, j, m, n, loss, available, limited_fraction)
-    @inbounds r[i, j, 1, m, n] = ifelse(loss > available, limited_fraction, one(limited_fraction))
+# Every cell that needs limiting sets the same flag, so the race between cells is benign
+@inline function store_limiter!(r, limiting, i, j, m, n, loss, available, limited_fraction)
+    needs_limiting = loss > available
+    @inbounds r[i, j, 1, m, n] = ifelse(needs_limiting, limited_fraction, one(limited_fraction))
+    if needs_limiting
+        @inbounds limiting[1] = 1
+    end
     return nothing
 end
 
@@ -481,7 +489,7 @@ end
     transport = (Fx⁺ - Fx⁻ + Fy⁺ - Fy⁻) * V⁻¹ + (Fκ⁺ - Fκ⁻) * κ_measure⁻¹ + (Fφ⁺ - Fφ⁻) * φ_measure⁻¹
     tendency = Sᵢⱼ - transport
 
-    store_limiter!(r, i, j, m, n, loss, available, limited_fraction)
+    store_limiter!(r, fluxes.limiting, i, j, m, n, loss, available, limited_fraction)
 
     @inbounds begin
         S[i, j, m, n] = Sᵢⱼ

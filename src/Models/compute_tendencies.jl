@@ -30,13 +30,14 @@ function compute_tendencies!(model::SpectralWaveModel; Δt=nothing, limiter=noth
                              model.group_velocity, doppler_velocities(model.coupling), model.wet_mask,
                              model.boundary_action, di, dj)
     compute_refraction_fluxes!(fluxes.κ, fluxes.φ, N.data, grid, spectral_grid, refraction)
+    fill!(fluxes.limiting, 0)
 
     launch!(arch, grid, size(N), _compute_unlimited_tendency!,
             G.data, data_or_nothing(limiter), fluxes.source, N.data, something(Δt, zero(eltype(N))), fluxes,
             grid, spectral_grid,
             model.wet_mask, model.sources, model.source_state, fields, data_or_nothing(damping_rate))
 
-    if needs_limiting(limiter)
+    if needs_limiting(limiter, fluxes)
         fill_halo_regions!(limiter)
         launch!(arch, grid, size(N), _compute_limited_tendency!,
                 G.data, limiter.data, fluxes.source, fluxes, grid, spectral_grid, model.wet_mask,
@@ -50,8 +51,8 @@ data_or_nothing(::Nothing) = nothing
 data_or_nothing(field) = field.data
 
 # Whether the unlimited tendency would drive any cell negative
-needs_limiting(::Nothing) = false
-needs_limiting(r) = minimum(interior(r)) < 1
+needs_limiting(::Nothing, fluxes) = false
+needs_limiting(r, fluxes) = on_architecture(CPU(), fluxes.limiting)[1] == 1
 
 # Only the pseudomomentum of the waves evolves with the wave action
 update_evolving_coupling!(coupling, model) = nothing
