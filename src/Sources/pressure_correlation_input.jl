@@ -140,17 +140,25 @@ end
 
 source_state(::PressureCorrelationInput, grid, spectral_grid, FT) = nothing
 
+# The wave-supported stress is integrated over each direction in parallel, and then summed over directions
 function source_state(::PressureCorrelationInput{<:WaveSupportedRoughness}, grid, spectral_grid, FT)
     friction_velocity = zeroth_moment_state(grid)
+    Nx, Ny, _ = size(grid)
+    _, Nη = coordinate_size(spectral_grid)
+    directional_wave_stress = zeros(architecture(grid), eltype(grid), Nx, Ny, Nη, 2)
     return (; friction_velocity, roughness_length = similar(friction_velocity),
-              wave_stress = zeroth_moment_state(grid))
+              wave_stress = zeroth_moment_state(grid), directional_wave_stress)
 end
-
 
 function compute_source_state!(state, s::PressureCorrelationInput{<:WaveSupportedRoughness}, fields)
     grid = fields.grid
-    launch!(architecture(grid), grid, size(state.friction_velocity), _compute_wave_supported_roughness!,
+    arch = architecture(grid)
+    launch!(arch, grid, size(state.friction_velocity), _compute_wave_supported_roughness!,
             state.friction_velocity, state.roughness_length, state.wave_stress, s, fields)
+    launch!(arch, grid, size(state.directional_wave_stress)[1:3], _compute_directional_wave_stress!,
+            state.directional_wave_stress, state.friction_velocity, state.roughness_length, s, fields)
+    launch!(arch, grid, size(state.wave_stress), _compute_kinematic_wave_stress!,
+            state.wave_stress, state.directional_wave_stress, s, fields)
     return nothing
 end
 
@@ -192,18 +200,18 @@ end
     return ifelse(calm, zero(FT), u★), ifelse(calm, zero(FT), z₀)
 end
 
-"""
-    kinematic_wave_stress(s::PressureCorrelationInput, N, spectral_grid, i, j, u★, z₀, φʷ)
+#####
+##### The wave-supported stress (ρ_w / ρ_a) ∫∫ k S_in d²k along the wind
+#####
 
-Return the component along the wind of the wave-supported stress ``(ρ_w / ρ_a) ∫∫ \\boldsymbol{k} S_{in} \\, d²k``.
-"""
-@inline function kinematic_wave_stress(s::PressureCorrelationInput, N, spectral_grid, i, j, u★, z₀, φʷ)
-    Nξ, Nη = coordinate_size(spectral_grid)
+# Components of the stress supported by the waves of the direction n, including the stress supported by the tail
+@inline function directional_wave_stress(s::PressureCorrelationInput, N, spectral_grid, i, j, n, u★, z₀, φʷ)
+    Nξ, _ = coordinate_size(spectral_grid)
     FT = eltype(N)
     τˣ = zero(FT)
     τʸ = zero(FT)
 
-    @inbounds for n in 1:Nη, m in 1:Nξ
+    @inbounds for m in 1:Nξ
         kx, ky = k_components(spectral_grid, m, n)
         κ = hypot(kx, ky)
         φ = atan(ky, kx)
@@ -214,23 +222,21 @@ Return the component along the wind of the wave-supported stress ``(ρ_w / ρ_a)
         τʸ += momentum_flux * sin(φ)
     end
 
-    τˣ, τʸ = add_tail_wave_stress(τˣ, τʸ, s, N, spectral_grid, i, j, u★, z₀, φʷ)
-    τʷ = s.water_density / s.air_density * (τˣ * cos(φʷ) + τʸ * sin(φʷ))
-    return max(τʷ, zero(FT))
+    return add_tail_wave_stress(τˣ, τʸ, s, N, spectral_grid, i, j, n, u★, z₀, φʷ)
 end
 
 const number_of_stress_tail_frequencies = 48
 
-@inline add_tail_wave_stress(τˣ, τʸ, s, N, spectral_grid, i, j, u★, z₀, φʷ) = τˣ, τʸ
+@inline add_tail_wave_stress(τˣ, τʸ, s, N, spectral_grid, i, j, n, u★, z₀, φʷ) = τˣ, τʸ
 
 # On frequency-direction grids, the stress supported by an f⁻⁵ tail of the variance spectrum above the grid,
 # as in WAVEWATCH III. Deep-water action density then decays as f⁻⁹, and cell measures grow as f⁴.
-@inline function add_tail_wave_stress(τˣ, τʸ, s, N, spectral_grid::FrequencyDirectionGrid, i, j, u★, z₀, φʷ)
-    Nf, Nφ = coordinate_size(spectral_grid)
+@inline function add_tail_wave_stress(τˣ, τʸ, s, N, spectral_grid::FrequencyDirectionGrid, i, j, n, u★, z₀, φʷ)
+    Nf, _ = coordinate_size(spectral_grid)
     FT = eltype(N)
     @inbounds r = spectral_grid.frequency[Nf] / spectral_grid.frequency[Nf - 1]
 
-    @inbounds for n in 1:Nφ, q in 1:number_of_stress_tail_frequencies
+    @inbounds for q in 1:number_of_stress_tail_frequencies
         κ = spectral_grid.κ[Nf] * r^(2q)
         φ = spectral_grid.φ[n]
         action = max(N[i, j, Nf, n], zero(FT)) * r^(-9q)
@@ -246,14 +252,43 @@ end
 
 @kernel function _compute_wave_supported_roughness!(friction_velocity, roughness_length, wave_stress, s, fields)
     i, j = @index(Global, NTuple)
-    U₁₀, φʷ = wind_speed_and_direction(s.wind, s.direction, fields, i, j)
+    U₁₀, _ = wind_speed_and_direction(s.wind, s.direction, fields, i, j)
     @inbounds u★, z₀ = friction_velocity_and_roughness(s, U₁₀, wave_stress[i, j])
 
     @inbounds begin
         friction_velocity[i, j] = u★
         roughness_length[i, j] = z₀
-        wave_stress[i, j] = kinematic_wave_stress(s, fields.action, fields.spectral_grid, i, j, u★, z₀, φʷ)
     end
+end
+
+@kernel function _compute_directional_wave_stress!(τ, friction_velocity, roughness_length, s, fields)
+    i, j, n = @index(Global, NTuple)
+    _, φʷ = wind_speed_and_direction(s.wind, s.direction, fields, i, j)
+    @inbounds u★ = friction_velocity[i, j]
+    @inbounds z₀ = roughness_length[i, j]
+    τˣ, τʸ = directional_wave_stress(s, fields.action, fields.spectral_grid, i, j, n, u★, z₀, φʷ)
+
+    @inbounds begin
+        τ[i, j, n, 1] = τˣ
+        τ[i, j, n, 2] = τʸ
+    end
+end
+
+# The component along the wind of the kinematic wave-supported stress
+@kernel function _compute_kinematic_wave_stress!(wave_stress, τ, s, fields)
+    i, j = @index(Global, NTuple)
+    _, φʷ = wind_speed_and_direction(s.wind, s.direction, fields, i, j)
+    FT = eltype(wave_stress)
+    τˣ = zero(FT)
+    τʸ = zero(FT)
+
+    @inbounds for n in 1:size(τ, 3)
+        τˣ += τ[i, j, n, 1]
+        τʸ += τ[i, j, n, 2]
+    end
+
+    τʷ = s.water_density / s.air_density * (τˣ * cos(φʷ) + τʸ * sin(φʷ))
+    @inbounds wave_stress[i, j] = max(τʷ, zero(FT))
 end
 
 @inline function friction_velocity_and_roughness(s::PressureCorrelationInput, ::Nothing, fields, i, j)
