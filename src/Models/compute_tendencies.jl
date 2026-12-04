@@ -19,7 +19,7 @@ function compute_tendencies!(model::SpectralWaveModel)
             model.group_velocity,
             doppler_velocities(model.coupling),
             refraction_velocities(model.coupling, model.spectral_advection),
-            model.sources, model.source_state, fields, min(Hx, 1), min(Hy, 1))
+            model.sources, model.source_state, fields, model.boundary_action, min(Hx, 1), min(Hy, 1))
 
     return nothing
 end

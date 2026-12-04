@@ -20,6 +20,24 @@ function materialize_horizontal_advection(advection::FluxFormAdvection, grid)
     return advection
 end
 
+# The incoming wave action at Bounded horizontal boundaries, tabulated on the spectral cells
+function materialize_boundary_action(boundary_action, arch, spectral_grid, FT)
+    cpu_spectral_grid = on_architecture(CPU(), spectral_grid)
+    Nξ, Nη = coordinate_size(cpu_spectral_grid)
+    table = [boundary_spectrum(boundary_action, k_components(cpu_spectral_grid, m, n)...) for m in 1:Nξ, n in 1:Nη]
+    all(>=(0), table) || throw(ArgumentError("boundary_action must be nonnegative"))
+    return on_architecture(arch, convert(Array{FT}, table))
+end
+
+boundary_spectrum(value::Number, kx, ky) = value
+boundary_spectrum(func, kx, ky) = func(kx, ky)
+
+# Transport and refraction are Cartesian: on curvilinear grids, rays would also turn along great circles
+validate_model_grid(::RectilinearGrid) = nothing
+validate_model_grid(grid) =
+    throw(ArgumentError("SpectralWaveModel requires a RectilinearGrid, but got a $(nameof(typeof(grid))). " *
+                        "Wave propagation on curved grids, which turns rays along great circles, is not implemented."))
+
 validate_spectral_advection(::Nothing) = nothing
 
 function validate_spectral_advection(advection)
@@ -32,7 +50,7 @@ end
 ##### SpectralWaveModel
 #####
 
-struct SpectralWaveModel{TS, A, G, SG, C, D, FT, N, HA, SA, CG, S, SS, CO, PS} <: AbstractModel{TS, A}
+struct SpectralWaveModel{TS, A, G, SG, C, D, FT, N, HA, SA, CG, S, SS, CO, PS, BA} <: AbstractModel{TS, A}
     architecture :: A
     grid :: G
     spectral_grid :: SG
@@ -49,6 +67,7 @@ struct SpectralWaveModel{TS, A, G, SG, C, D, FT, N, HA, SA, CG, S, SS, CO, PS} <
     coupling :: CO
     propagation_smoothing :: PS
     timestepper :: TS
+    boundary_action :: BA
 end
 
 """
@@ -62,7 +81,8 @@ end
                       sources = nothing,
                       velocities = nothing,
                       propagation_smoothing = nothing,
-                      timestepper = :ForwardEuler)
+                      timestepper = :ForwardEuler,
+                      boundary_action = 0)
 
 Return a model for the wave action density ``N(x, y, \\boldsymbol{k}, t)`` on the product of the horizontal
 cells of `grid` and the spectral cells of `spectral_grid`, which obeys
@@ -90,6 +110,11 @@ Keyword arguments
                 a `NamedTuple` or [`PrescribedVelocities`](@ref) with `u` and `v`, or [`PseudomomentumVelocities`](@ref).
 - `propagation_smoothing`: [`SpatialAveraging`](@ref) or `nothing`.
 - `timestepper`: One of `:ForwardEuler`, `:SemiImplicitEuler`, `:AB2`, or `:RK3`.
+- `boundary_action`: The wave action spectrum outside the `Bounded` horizontal boundaries of `grid`,
+                     which is carried into the domain where the transport velocity points inward:
+                     a number or a function `boundary_action(kx, ky)`. Wave action leaves the domain
+                     freely where the transport velocity points outward. The default, `0`, describes
+                     an open boundary with no incoming waves.
 
 Example
 =======
@@ -124,8 +149,10 @@ function SpectralWaveModel(grid::AbstractGrid, spectral_grid::AbstractSpectralGr
                            sources = nothing,
                            velocities = nothing,
                            propagation_smoothing = nothing,
-                           timestepper = :ForwardEuler)
+                           timestepper = :ForwardEuler,
+                           boundary_action = 0)
 
+    validate_model_grid(grid)
     arch = architecture(grid)
     FT = eltype(grid)
     g = convert(FT, gravitational_acceleration)
@@ -145,11 +172,12 @@ function SpectralWaveModel(grid::AbstractGrid, spectral_grid::AbstractSpectralGr
     state = source_state(sources, grid, spectral_grid, FT)
     propagation_smoothing = materialize_propagation_smoothing(propagation_smoothing, action, g)
     timestepper = TimeStepper(timestepper, action)
+    boundary_action = materialize_boundary_action(boundary_action, arch, spectral_grid, FT)
 
     model = SpectralWaveModel(arch, grid, spectral_grid, clock, depth, g, action, tendencies,
                               horizontal_advection, spectral_advection,
                               group_velocity, sources, state, coupling,
-                              propagation_smoothing, timestepper)
+                              propagation_smoothing, timestepper, boundary_action)
 
     update_coupling!(model)
 
