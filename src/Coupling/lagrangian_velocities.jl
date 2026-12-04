@@ -129,11 +129,14 @@ function stretched_q_grid(grid, spectral_grid, depth; Nz=nothing, surface_spacin
     Nx, Ny, _ = size(grid)
     TX, TY, _ = topology(grid)
 
+    # Flat horizontal dimensions have no size and no coordinate
+    x = TX === Flat ? (;) : (; x = horizontal_faces(grid, 1))
+    y = TY === Flat ? (;) : (; y = horizontal_faces(grid, 2))
+    horizontal_size = (TX === Flat ? () : (Nx,))..., (TY === Flat ? () : (Ny,))...
+
     return RectilinearGrid(architecture(grid), FT;
-                           size = (Nx, Ny, Nz),
-                           x = horizontal_faces(grid, 1),
-                           y = horizontal_faces(grid, 2),
-                           z,
+                           size = (horizontal_size..., Nz),
+                           x..., y..., z,
                            topology = (TX, TY, Bounded))
 end
 

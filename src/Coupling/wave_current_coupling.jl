@@ -80,7 +80,10 @@ update_coupling!(::Nothing, N, grid, spectral_grid) = nothing
 # Velocities on staggered grids are interpolated to cell centers
 centered_velocity(u::AbstractArray) = u
 centered_velocity(u::Field{Center, Center, Center}) = u
-centered_velocity(u::AbstractField) = compute!(Field(@at (Center, Center, Center) u))
+function centered_velocity(u::AbstractField)
+    fill_halo_regions!(u)
+    return compute!(Field(@at (Center, Center, Center) u))
+end
 
 function update_coupling!(coupling::PrescribedCurrentCoupling, N, grid, spectral_grid)
     u = centered_velocity(coupling.velocities.u)
@@ -109,23 +112,42 @@ function finalize_doppler_velocity!(coupling, grid)
     fill_horizontal_halos!(coupling.∂κUy, grid)
 
     Hx, Hy, _ = halo_size(grid)
+    TX, TY, _ = topology(grid)
     launch!(architecture(grid), grid, size(coupling.∂xUx), _compute_doppler_velocity_gradients!,
             coupling.∂xUx, coupling.∂yUx, coupling.∂xUy, coupling.∂yUy, coupling.Ux, coupling.Uy, grid,
-            min(Hx, 1), min(Hy, 1))
+            min(Hx, 1), min(Hy, 1), TX === Bounded, TY === Bounded)
 
     return nothing
 end
 
-# Centered differences between the neighboring cell centers; `di` and `dj` are zero in Flat directions
-@kernel function _compute_doppler_velocity_gradients!(∂xUx, ∂yUx, ∂xUy, ∂yUy, Ux, Uy, grid, di, dj)
+# Indices of the neighbors used to difference across the cell `i`: centered in the interior, one-sided
+# next to the boundaries of Bounded directions, and none in Flat directions, where `di` is zero
+@inline difference_indices(i, N, di, bounded) =
+    (ifelse(bounded & (i == 1), i, i - di), ifelse(bounded & (i == N), i, i + di))
+
+# The distance between the centers of the cells `i⁻` and `i⁺`, or one if they coincide
+@inline function x_difference_spacing(i, j, i⁻, i⁺, grid)
+    Δx = ifelse(i⁻ < i, Δxᶠᶜᶜ(i, j, 1, grid), zero(grid)) + ifelse(i⁺ > i, Δxᶠᶜᶜ(i + 1, j, 1, grid), zero(grid))
+    return ifelse(Δx == 0, one(grid), Δx)
+end
+
+@inline function y_difference_spacing(i, j, j⁻, j⁺, grid)
+    Δy = ifelse(j⁻ < j, Δyᶜᶠᶜ(i, j, 1, grid), zero(grid)) + ifelse(j⁺ > j, Δyᶜᶠᶜ(i, j + 1, 1, grid), zero(grid))
+    return ifelse(Δy == 0, one(grid), Δy)
+end
+
+@kernel function _compute_doppler_velocity_gradients!(∂xUx, ∂yUx, ∂xUy, ∂yUy, Ux, Uy, grid, di, dj, bounded_x, bounded_y)
     i, j, m = @index(Global, NTuple)
-    Δx = Δxᶠᶜᶜ(i, j, 1, grid) + Δxᶠᶜᶜ(i + 1, j, 1, grid)
-    Δy = Δyᶜᶠᶜ(i, j, 1, grid) + Δyᶜᶠᶜ(i, j + 1, 1, grid)
+    Nx, Ny, _ = size(grid)
+    i⁻, i⁺ = difference_indices(i, Nx, di, bounded_x)
+    j⁻, j⁺ = difference_indices(j, Ny, dj, bounded_y)
+    Δx = x_difference_spacing(i, j, i⁻, i⁺, grid)
+    Δy = y_difference_spacing(i, j, j⁻, j⁺, grid)
 
     @inbounds begin
-        ∂xUx[i, j, m] = (Ux[i + di, j, m] - Ux[i - di, j, m]) / Δx
-        ∂yUx[i, j, m] = (Ux[i, j + dj, m] - Ux[i, j - dj, m]) / Δy
-        ∂xUy[i, j, m] = (Uy[i + di, j, m] - Uy[i - di, j, m]) / Δx
-        ∂yUy[i, j, m] = (Uy[i, j + dj, m] - Uy[i, j - dj, m]) / Δy
+        ∂xUx[i, j, m] = (Ux[i⁺, j, m] - Ux[i⁻, j, m]) / Δx
+        ∂yUx[i, j, m] = (Ux[i, j⁺, m] - Ux[i, j⁻, m]) / Δy
+        ∂xUy[i, j, m] = (Uy[i⁺, j, m] - Uy[i⁻, j, m]) / Δx
+        ∂yUy[i, j, m] = (Uy[i, j⁺, m] - Uy[i, j⁻, m]) / Δy
     end
 end
