@@ -53,7 +53,6 @@ export
     SpectralWaveModel, SpatialAveraging, compute_tendencies!, cfl
 
 using Adapt: Adapt, adapt
-using Atomix: @atomic
 using KernelAbstractions: @kernel, @index
 using OffsetArrays: OffsetArray
 using Printf: @sprintf

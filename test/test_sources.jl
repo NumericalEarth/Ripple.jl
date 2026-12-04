@@ -318,7 +318,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         spectrum = JONSWAPSpectrum(Hs=3, Tp=8, spread=0.5)
         model = source_model(dia, spectral_grid, spectrum)
 
-        transfer = Array(Ripple.computed_source_state(model.sources, model))[1, 1, :, :]
+        transfer = Array(Ripple.computed_source_state(model.sources, model).transfer)[1, 1, :, :]
         weights = host(spectral_cell_measures(spectral_grid))
         κ = cpu_grid.κ
         σ = sqrt.(g .* κ)
@@ -330,7 +330,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
             interior_action[1, 1, m, n] = exp(-((m - 15) / 3)^2) * max(cos(cpu_grid.φ[n]), 0)^2 + 1e-3
         end
         interior = source_model(dia, spectral_grid, interior_action)
-        interior_transfer = Array(Ripple.computed_source_state(interior.sources, interior))[1, 1, :, :] .* weights
+        interior_transfer = Array(Ripple.computed_source_state(interior.sources, interior).transfer)[1, 1, :, :] .* weights
         @test abs(sum(interior_transfer)) < 1e-12 * sum(abs, interior_transfer)
         @test abs(sum(σ .* interior_transfer)) < 1e-12 * sum(abs, σ .* interior_transfer)
 
@@ -347,11 +347,11 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
 
         # The interactions are cubic in the wave action
         doubled = source_model(dia, spectral_grid, 2 .* host(model.action))
-        doubled_transfer = Array(Ripple.computed_source_state(doubled.sources, doubled))[1, 1, :, :]
+        doubled_transfer = Array(Ripple.computed_source_state(doubled.sources, doubled).transfer)[1, 1, :, :]
         @test doubled_transfer ≈ 8 .* transfer
 
         still = source_model(dia, spectral_grid, 0)
-        @test all(Array(Ripple.computed_source_state(still.sources, still)) .== 0)
+        @test all(Array(Ripple.computed_source_state(still.sources, still).transfer) .== 0)
 
         # Gains are production, and losses are damping
         m, n = Tuple(argmax(transfer))
@@ -377,7 +377,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
                 N[1, 1, m, n] = abs(x) < 1 ? (1 - x^2)^3 * exp(-2 * sin(φ[n] / 2)^2 / 0.3) : 0.0
             end
             model = source_model(dia, grid, N)
-            T = Array(Ripple.computed_source_state(model.sources, model))[1, 1, :, :] .* host(spectral_cell_measures(grid))
+            T = Array(Ripple.computed_source_state(model.sources, model).transfer)[1, 1, :, :] .* host(spectral_cell_measures(grid))
             σ = 2π .* f
             κ = σ .^ 2 ./ g
             @test abs(sum(T)) < 1e-12 * sum(abs, T)
@@ -406,7 +406,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
             N[1, 1, c...] = Nc
             N[1, 1, p...] = Np
             model = source_model(dia, ratio_grid, N)
-            return Array(Ripple.computed_source_state(model.sources, model))[1, 1, c...]
+            return Array(Ripple.computed_source_state(model.sources, model).transfer)[1, 1, c...]
         end
 
         # Only the terms N_c² N_p and N_c N_p² contribute at c; isolate the first
