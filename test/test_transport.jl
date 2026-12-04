@@ -325,6 +325,35 @@
         end
     end
 
+    @testset "Spatial averaging preserves uniform fields on every topology" begin
+        L = 10kilometers
+        spectral_grid = polar_grid(Nκ=3, Nφ=8)
+        grids = (RectilinearGrid(arch; size=32, halo=3, y=(0, L), topology=(Flat, Periodic, Flat)),
+                 RectilinearGrid(arch; size=32, halo=3, x=(0, L), topology=(Periodic, Flat, Flat)),
+                 RectilinearGrid(arch; size=32, halo=3, y=(0, L), topology=(Flat, Bounded, Flat)),
+                 RectilinearGrid(arch; size=(16, 16), halo=(3, 3), x=(0, L), y=(0, L), topology=(Bounded, Bounded, Flat)),
+                 RectilinearGrid(arch; size=(16, 16), halo=(3, 3), x=(0, L), y=(0, L), topology=(Periodic, Bounded, Flat)))
+
+        for grid in grids
+            # Large time steps make the averaging rectangle span many cells
+            model = SpectralWaveModel(grid, spectral_grid; advection=nothing, propagation_smoothing=SpatialAveraging(αs=1, αn=1))
+            set!(model, N=1)
+            for _ in 1:3
+                time_step!(model, 1hour)
+            end
+            @test all(host(model.action) .≈ 1)
+        end
+
+        # Averaging in a Flat direction does nothing, so a profile along y in a bin that propagates along x is unchanged
+        grid = first(grids)
+        spectral_grid = PolarWaveVectorGrid(arch; κ=[0.05, 0.1, 0.2], φ=[0.0], φ_faces=[-0.01, 0.01])
+        model = SpectralWaveModel(grid, spectral_grid; advection=nothing, propagation_smoothing=SpatialAveraging(αs=1, αn=0))
+        set!(model, N=(x, y, kx, ky) -> 1 + exp(-(y - L / 2)^2 / (L / 8)^2))
+        initial = host(model.action)
+        time_step!(model, 1hour)
+        @test host(model.action) ≈ initial
+    end
+
     @testset "Courant number" begin
         L = 10kilometers
         spectral_grid = polar_grid(Nκ=2, Nφ=8)

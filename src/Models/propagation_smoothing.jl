@@ -63,8 +63,9 @@ function apply_propagation_smoothing!(model, smoothing::SpatialAveraging, Δt)
     grid = model.grid
     N = model.action
     Ñ = smoothing.scratch
-    Δx⁻¹ = 1 / uniform_spacing(grid, 1)
-    Δy⁻¹ = 1 / uniform_spacing(grid, 2)
+    # The rectangle has no extent in Flat directions
+    Δx⁻¹ = topology(grid, 1) === Flat ? zero(eltype(N)) : 1 / uniform_spacing(grid, 1)
+    Δy⁻¹ = topology(grid, 2) === Flat ? zero(eltype(N)) : 1 / uniform_spacing(grid, 2)
     periodic_x = topology(grid, 1) === Periodic
     periodic_y = topology(grid, 2) === Periodic
 
