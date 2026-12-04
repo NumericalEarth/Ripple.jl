@@ -32,11 +32,12 @@
 
     @testset "Peaks and directions" begin
         grid = RectilinearGrid(arch; size=(2, 2, 1), extent=(1, 1, 1))
-        spectral_grid = PolarWaveVectorGrid(arch; κ=[1.0, 2.0, 4.0], φ=range(0, 2π, length=9)[1:8])
+        spectral_grid = PolarWaveVectorGrid(arch; κ=[1.0, 2.0, 3.0], φ=range(0, 2π, length=9)[1:8])
         N = WaveActionField(grid, spectral_grid)
 
-        # A spectrum that peaks at κ = 2 and φ = π/2
-        set!(N, (x, y, kx, ky) -> abs(kx) < 1e-12 && ky ≈ 2 ? 10 : 0.1)
+        # A spectrum that peaks at κ = 2 and φ = π/2. The spectrum is symmetric about the peak
+        # on a uniform grid, so the parabolic refinement of the peak wavenumber is exact.
+        set!(N, (x, y, kx, ky) -> abs(kx) < 1e-12 && ky ≈ 2 ? 10 : 0)
         @test all(host(peak_direction(N)) .≈ π / 2)
         @test all(host(peak_wavenumber(N)) .≈ 2)
         @test all(host(deep_water_peak_phase_speed(N; gravitational_acceleration=8)) .≈ 2)
@@ -56,6 +57,33 @@
         @test all(host(peak_wavenumber(C)) .≈ sqrt(2))
     end
 
+    @testset "Peaks on logarithmic grids" begin
+        # The direction-integrated density D(κ) = ∫ N κ dφ = 2π exp(-(κ - κₚ)² / 2s²) peaks at κₚ,
+        # which lies between the cells of a grid with 20% spacing
+        grid = column_grid()
+        κ = [0.02 * 1.2^(m - 1) for m in 1:24]
+        spectral_grid = PolarWaveVectorGrid(arch; κ, φ=range(0, 2π, length=9)[1:8])
+        N = WaveActionField(grid, spectral_grid)
+        κₚ, s = 0.237, 0.06
+        set!(N, (x, y, kx, ky) -> exp(-(hypot(kx, ky) - κₚ)^2 / (2s^2)) / hypot(kx, ky))
+
+        Δκ = 0.2κₚ
+        @test abs(host(peak_wavenumber(N))[1] - κₚ) < 0.05Δκ
+        g = 9.81
+        @test host(deep_water_peak_phase_speed(N; gravitational_acceleration=g))[1] ≈ sqrt(g / κₚ) rtol=0.01
+
+        # On frequency grids, the action density in frequency is ∫ N κ (dκ/df) dφ ∝ f³ N in deep water,
+        # so it peaks at fₚ for N ∝ exp(-(f - fₚ)² / 2s²) / f³
+        frequency = [0.04 * 1.15^(m - 1) for m in 1:24]
+        frequency_grid = FrequencyDirectionGrid(arch; frequency, φ=range(0, 2π, length=9)[1:8], gravitational_acceleration=g)
+        F = WaveActionField(grid, frequency_grid)
+        fₚ, s = 0.113, 0.02
+        f(kx, ky) = sqrt(g * hypot(kx, ky)) / 2π
+        set!(F, (x, y, kx, ky) -> exp(-(f(kx, ky) - fₚ)^2 / (2s^2)) / f(kx, ky)^3)
+        @test abs(host(peak_frequency(F))[1] - fₚ) < 0.05 * 0.15fₚ
+        @test host(peak_period(F))[1] ≈ 1 / fₚ rtol=0.01
+    end
+
     @testset "Frequency diagnostics" begin
         grid = column_grid()
         spectral_grid = frequency_grid(Nf=4, Nφ=8)
@@ -71,9 +99,11 @@
         f₃ = cpu_spectral_grid.frequency[3]
         κ₃ = cpu_spectral_grid.κ[3]
         set!(N, (x, y, kx, ky) -> hypot(kx, ky) ≈ κ₃ ? 10 : 1)
-        @test host(peak_frequency(N))[1] == f₃
-        @test host(peak_period(N))[1] == 1 / f₃
-        @test host(peak_wavenumber(N))[1] == κ₃
+        # The parabolic refinement of a single-cell spike stays within the neighboring cells
+        f₂, f₄ = cpu_spectral_grid.frequency[2], cpu_spectral_grid.frequency[4]
+        @test f₂ < host(peak_frequency(N))[1] < f₄
+        @test host(peak_period(N))[1] ≈ 1 / host(peak_frequency(N))[1]
+        @test host(peak_wavenumber(N))[1] ≈ κ₃ rtol=0.1
 
         P = WaveActionField(grid, polar_grid())
         @test_throws ArgumentError mean_frequency(P)
