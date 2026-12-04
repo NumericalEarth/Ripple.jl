@@ -222,49 +222,39 @@
         work_density() = sum((column(u) .* column(∂t_pu) .+ column(v) .* column(∂t_pv)) .* Δz)
         wave_energy() = total_deep_water_energy(waves.action)
 
-        function step_waves!(Δt)
+        # Waves and current are advanced over the same interval: the waves step from N⁻ to N⁺ with the
+        # current at the start of the step, then the current steps with ∂ₜp = (p⁺ - p⁻) / Δt.
+        # ∂ₜp is constant over the ocean step, so the trapezoidal rule integrates the work accurately.
+        Δt = 10minutes
+        work = 0.0
+        energies = Float64[]
+        for _ in 1:round(Int, 2days / Δt)
             copyto!(N⁻.data, waves.action.data)
             time_step!(waves, Δt)
             compute_pseudomomentum_tendency!(∂t_pu, ∂t_pv, waves.action, N⁻, Δt, coupling.depth, coupling.qtransform)
-            return nothing
-        end
-
-        Δt = 10minutes
-        step_waves!(Δt)
-        work = Ref(0.0)
-        previous_work_density = Ref(0.0)
-        energies = Float64[]
-
-        function couple!(sim)
-            iteration(sim) == 0 && return nothing
-            # ∂ₜp is constant over each ocean step, so the trapezoidal rule integrates the work accurately
-            work[] += sim.Δt * (previous_work_density[] + work_density()) / 2
+            work_before = work_density()
+            time_step!(ocean, Δt)
+            work += Δt * (work_before + work_density()) / 2
             update_coupling!(waves)
-            step_waves!(sim.Δt)
-            previous_work_density[] = work_density()
             push!(energies, wave_energy() + kinetic_energy())
-            return nothing
         end
-
-        simulation = Simulation(ocean; Δt, stop_time=2days, verbose=false)
-        add_callback!(simulation, couple!)
-        run!(simulation)
+        @test waves.clock.time ≈ ocean.clock.time
 
         N★ = WaveActionField(wave_grid, spectral_grid)
         set!(N★, target)
         p★u, _ = pseudomomentum_fields(N★, coupling.depth, coupling.qtransform)
         p★ = column(p★u)
-        t = time(simulation)
+        t = ocean.clock.time
         analytic = @. α * p★ / (α - im * f) * (exp(-im * f * t) - exp(-α * t))
 
-        @test column(u) ≈ real.(analytic) rtol=1e-2 atol=1e-2 * maximum(abs, p★)
-        @test column(v) ≈ imag.(analytic) rtol=1e-2 atol=1e-2 * maximum(abs, p★)
-        @test kinetic_energy() ≈ α^2 * sum(p★ .^ 2 .* Δz) / 2 / (α^2 + f^2) rtol=1e-2
-        @test abs(kinetic_energy() - work[]) < 1e-3 * kinetic_energy()
+        @test column(u) ≈ real.(analytic) atol=1e-3 * maximum(abs, p★)
+        @test column(v) ≈ imag.(analytic) atol=1e-3 * maximum(abs, p★)
+        @test kinetic_energy() ≈ α^2 * sum(p★ .^ 2 .* Δz) / 2 / (α^2 + f^2) rtol=1e-3
+        @test abs(kinetic_energy() - work) < 2e-4 * kinetic_energy()
 
         # Over the last half day, the waves are fully grown and the coupled energy is conserved
         # to a small fraction of the kinetic energy (time stepping of Coriolis is slightly dissipative)
         last_half_day = energies[end - round(Int, 12hours / Δt):end]
-        @test maximum(last_half_day) - minimum(last_half_day) < 1e-3 * kinetic_energy()
+        @test maximum(last_half_day) - minimum(last_half_day) < 2e-4 * kinetic_energy()
     end
 end

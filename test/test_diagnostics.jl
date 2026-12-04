@@ -32,18 +32,18 @@
 
     @testset "Peaks and directions" begin
         grid = RectilinearGrid(arch; size=(2, 2, 1), extent=(1, 1, 1))
-        spectral_grid = PolarWaveVectorGrid(arch; κ=[1.0, 2.0, 3.0], φ=range(0, 2π, length=9)[1:8])
+        spectral_grid = PolarWaveVectorGrid(arch; κ=[1.0, 4.0, 9.0], φ=range(0, 2π, length=9)[1:8])
         N = WaveActionField(grid, spectral_grid)
 
-        # A spectrum that peaks at κ = 2 and φ = π/2. The spectrum is symmetric about the peak
-        # on a uniform grid, so the parabolic refinement of the peak wavenumber is exact.
-        set!(N, (x, y, kx, ky) -> abs(kx) < 1e-12 && ky ≈ 2 ? 10 : 0)
+        # A spectrum that peaks at κ = 4 and φ = π/2. Radial peaks are located in √κ ∝ frequency,
+        # in which the grid is uniform, so the parabolic refinement of this symmetric peak is exact.
+        set!(N, (x, y, kx, ky) -> abs(kx) < 1e-12 && ky ≈ 4 ? 10 : 0)
         @test all(host(peak_direction(N)) .≈ π / 2)
-        @test all(host(peak_wavenumber(N)) .≈ 2)
-        @test all(host(deep_water_peak_phase_speed(N; gravitational_acceleration=8)) .≈ 2)
-        @test all(host(wave_age(N, 4; gravitational_acceleration=8)) .≈ 0.5)
-        @test all(host(wave_age(N, fill(4.0, 2, 2); gravitational_acceleration=8)) .≈ 0.5)
-        @test all(host(wave_age(N, (x, y, t) -> 4 + t; time=4, gravitational_acceleration=8)) .≈ 0.25)
+        @test all(host(peak_wavenumber(N)) .≈ 4)
+        @test all(host(deep_water_peak_phase_speed(N; gravitational_acceleration=16)) .≈ 2)
+        @test all(host(wave_age(N, 4; gravitational_acceleration=16)) .≈ 0.5)
+        @test all(host(wave_age(N, fill(4.0, 2, 2); gravitational_acceleration=16)) .≈ 0.5)
+        @test all(host(wave_age(N, (x, y, t) -> 4 + t; time=4, gravitational_acceleration=16)) .≈ 0.25)
         @test all(isapprox.(host(mean_direction(N)), π / 2; atol=1e-2))
 
         ex, ey = mean_direction_vector(N)
@@ -57,31 +57,34 @@
         @test all(host(peak_wavenumber(C)) .≈ sqrt(2))
     end
 
-    @testset "Peaks on logarithmic grids" begin
-        # The direction-integrated density D(κ) = ∫ N κ dφ = 2π exp(-(κ - κₚ)² / 2s²) peaks at κₚ,
-        # which lies between the cells of a grid with 20% spacing
+    @testset "Peaks of JONSWAP spectra on non-uniform and linear grids" begin
+        # For γ = 1, the frequency spectrum E(f) of a JONSWAP spectrum peaks exactly at 1 / Tp
         grid = column_grid()
-        κ = [0.02 * 1.2^(m - 1) for m in 1:24]
-        spectral_grid = PolarWaveVectorGrid(arch; κ, φ=range(0, 2π, length=9)[1:8])
-        N = WaveActionField(grid, spectral_grid)
-        κₚ, s = 0.237, 0.06
-        set!(N, (x, y, kx, ky) -> exp(-(hypot(kx, ky) - κₚ)^2 / (2s^2)) / hypot(kx, ky))
-
-        Δκ = 0.2κₚ
-        @test abs(host(peak_wavenumber(N))[1] - κₚ) < 0.05Δκ
         g = 9.81
-        @test host(deep_water_peak_phase_speed(N; gravitational_acceleration=g))[1] ≈ sqrt(g / κₚ) rtol=0.01
+        Tp = 10
+        fₚ = 1 / Tp
+        κₚ = (2π * fₚ)^2 / g
+        φ = range(0, 2π, length=37)[1:36]
+        spectrum = JONSWAPSpectrum(Hs=2, Tp=Tp, gamma=1)
 
-        # On frequency grids, the action density in frequency is ∫ N κ (dκ/df) dφ ∝ f³ N in deep water,
-        # so it peaks at fₚ for N ∝ exp(-(f - fₚ)² / 2s²) / f³
-        frequency = [0.04 * 1.15^(m - 1) for m in 1:24]
-        frequency_grid = FrequencyDirectionGrid(arch; frequency, φ=range(0, 2π, length=9)[1:8], gravitational_acceleration=g)
-        F = WaveActionField(grid, frequency_grid)
-        fₚ, s = 0.113, 0.02
-        f(kx, ky) = sqrt(g * hypot(kx, ky)) / 2π
-        set!(F, (x, y, kx, ky) -> exp(-(f(kx, ky) - fₚ)^2 / (2s^2)) / f(kx, ky)^3)
-        @test abs(host(peak_frequency(F))[1] - fₚ) < 0.05 * 0.15fₚ
-        @test host(peak_period(F))[1] ≈ 1 / fₚ rtol=0.01
+        # Geometric spacing of 5%, linear spacing, and coarse geometric spacing of 15%
+        for (frequency, tolerance) in (([0.04 * 1.05^(m - 1) for m in 1:60], 5e-3),
+                                       (collect(0.03:0.005:0.6), 5e-3),
+                                       ([0.04 * 1.15^(m - 1) for m in 1:24], 2e-2))
+            N = WaveActionField(grid, FrequencyDirectionGrid(arch; frequency, φ, gravitational_acceleration=g))
+            set!(N, spectrum)
+            @test host(peak_period(N))[1] ≈ Tp rtol=tolerance
+            @test host(peak_frequency(N))[1] ≈ fₚ rtol=tolerance
+            @test host(peak_wavenumber(N))[1] ≈ κₚ rtol=2tolerance
+        end
+
+        for κ in (collect(range(0.005, 0.3, length=120)), [0.005 * 1.08^(m - 1) for m in 1:50])
+            N = WaveActionField(grid, PolarWaveVectorGrid(arch; κ, φ))
+            set!(N, spectrum)
+            @test host(peak_wavenumber(N))[1] ≈ κₚ rtol=1e-2
+            @test host(deep_water_peak_phase_speed(N; gravitational_acceleration=g))[1] ≈ sqrt(g / κₚ) rtol=5e-3
+            @test host(wave_age(N, 15; gravitational_acceleration=g))[1] ≈ sqrt(g / κₚ) / 15 rtol=5e-3
+        end
     end
 
     @testset "Frequency diagnostics" begin

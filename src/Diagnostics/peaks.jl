@@ -1,7 +1,7 @@
 #####
-##### Spectral peaks. Peaks are located at the maximum of a spectral *density*, rather than of
-##### cell-integrated action, so that they are not biased towards wide cells on non-uniform
-##### (for example, logarithmic) grids. Peaks of one-dimensional spectra are refined by fitting
+##### Spectral peaks. Peaks are located at the maximum of the density of the variance spectrum,
+##### rather than of cell-integrated action, so that they are not biased on non-uniform grids and agree
+##### with the peak of the frequency spectrum E(f). Peaks of one-dimensional spectra are refined by fitting
 ##### a parabola through the density at the peak cell and its two neighbors.
 #####
 
@@ -16,7 +16,7 @@ D_ℓ = \\frac{1}{Δξ_ℓ} ∑ N w,
 
 where the sum is over `dims` (`dims = 2` sums over direction and returns a peak in the radial
 coordinate; `dims = 1` sums over the radial coordinate and returns a peak in direction),
-`w` are the spectral cell measures, and `Δξ_ℓ` are the `widths` of the bands.
+`w` are the cell integrals of ``σ ∝ \\sqrt{κ}`` (so that ``N w`` is proportional to the variance in each cell), and `Δξ_ℓ` are the `widths` of the bands.
 The kernel returns `transform(ξ★)`, where `ξ★` is the coordinate of the largest ``D_ℓ``.
 If `refine` is true, `ξ★` is the vertex of the parabola through the density at the peak band and its neighbors.
 """
@@ -95,16 +95,17 @@ end
 end
 
 """
-    CellPeak(data, values)
+    CellPeak(data, scale, values)
 
-Kernel function that returns `values[m, n]` in the spectral cell with the largest action density.
+Kernel function that returns `values[m, n]` in the spectral cell with the largest `N * scale`.
 """
-struct CellPeak{D, V}
+struct CellPeak{D, S, V}
     data :: D
+    scale :: S
     values :: V
 end
 
-Adapt.adapt_structure(to, p::CellPeak) = CellPeak(adapt(to, p.data), adapt(to, p.values))
+Adapt.adapt_structure(to, p::CellPeak) = CellPeak(adapt(to, p.data), adapt(to, p.scale), adapt(to, p.values))
 
 @inline function (p::CellPeak)(i, j, k, grid)
     Nξ, Nη = size(p.values)
@@ -112,7 +113,7 @@ Adapt.adapt_structure(to, p::CellPeak) = CellPeak(adapt(to, p.data), adapt(to, p
     peak = typemin(FT)
     peak_value = zero(eltype(p.values))
     @inbounds for n in 1:Nη, m in 1:Nξ
-        density = p.data[i, j, 1, m, n]
+        density = p.data[i, j, 1, m, n] * p.scale[m, n]
         larger = density > peak
         peak = ifelse(larger, density, peak)
         peak_value = ifelse(larger, p.values[m, n], peak_value)
@@ -122,21 +123,31 @@ end
 
 host_vector(FT, v) = convert(Array{FT}, Array(v))
 
+# Peaks are peaks of the variance spectrum, whose density in each cell is ∝ σ N with σ ∝ √κ.
+# The deep-water energy measures ∫ σ d²k are exact over polar cells; `g` scales all of them equally.
+variance_weights(N) = deep_water_energy_measures(N, default_gravitational_acceleration)
+
 function band_peak(N::ProductField, dims, centers, faces, transform; refine=true)
     FT = eltype(N)
     arch = architecture(N.spectral_grid)
     widths = on_architecture(arch, diff(host_vector(FT, faces)))
     coordinates = on_architecture(arch, host_vector(FT, centers))
-    peak = BandPeak{dims}(N.data, spectral_cell_measures(N.spectral_grid), widths, coordinates, transform, refine)
+    peak = BandPeak{dims}(N.data, variance_weights(N), widths, coordinates, transform, refine)
     return spectral_reduction(peak, N)
 end
 
-cell_peak(N::ProductField, values) = spectral_reduction(CellPeak(N.data, values), N)
+function cell_peak(N::ProductField, values)
+    scale = spectral_table((grid, m, n) -> sqrt(radial_wavenumber(grid, m, n)), N.spectral_grid, eltype(N))
+    return spectral_reduction(CellPeak(N.data, scale, values), N)
+end
 
-# Peak of `f(κ)` in the density over κ for polar grids, and over cells otherwise
-radial_peak(f, N::ProductField, grid::PolarSpectralGrid) = band_peak(N, 2, grid.κ, grid.κ_faces, f)
-radial_peak(f, N::ProductField, grid) =
-    cell_peak(N, spectral_table((grid, m, n) -> f(radial_wavenumber(grid, m, n)), grid, eltype(N)))
+# The radial peak of polar spectra is the peak of the variance density per unit frequency,
+# located with the coordinate s = √κ ∝ σ, and transformed to `f(κ) = f(s²)`.
+struct SquaredArgument{F}
+    func :: F
+end
+
+@inline (t::SquaredArgument)(s) = t.func(s^2)
 
 struct DeepWaterPhaseSpeed{FT}
     gravitational_acceleration :: FT
@@ -144,12 +155,18 @@ end
 
 @inline (c::DeepWaterPhaseSpeed)(κ) = sqrt(c.gravitational_acceleration / κ)
 
+radial_peak(f, N::ProductField, grid::PolarSpectralGrid) =
+    band_peak(N, 2, sqrt.(host_vector(eltype(N), grid.κ)), sqrt.(host_vector(eltype(N), grid.κ_faces)), SquaredArgument(f))
+
+radial_peak(f, N::ProductField, grid) =
+    cell_peak(N, spectral_table((grid, m, n) -> f(radial_wavenumber(grid, m, n)), grid, eltype(N)))
+
 """
     peak_wavenumber(N::ProductField)
 
-Return a `Field` for the wavenumber magnitude at the peak of the spectral density.
-On polar grids, the peak of the direction-integrated density ``∫ N κ \\, dφ`` is refined by parabolic interpolation,
-so that the peak is not biased on non-uniform grids.
+Return a `Field` for the wavenumber magnitude at the peak of the variance spectrum.
+On polar grids, this is the wavenumber of the peak of the frequency spectrum ``E(f)``,
+located with parabolic refinement so that it is not biased on non-uniform grids.
 """
 peak_wavenumber(N::ProductField) = radial_peak(identity, N, N.spectral_grid)
 

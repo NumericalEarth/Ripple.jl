@@ -70,22 +70,14 @@ waves = SpectralWaveModel(wave_grid, spectral_grid; velocities = PrescribedVeloc
 
 # ## Coupling
 #
-# The waves run one step ahead of the ocean: after each wave step from ``N⁻`` to ``N⁺``,
-# `compute_pseudomomentum_tendency!` evaluates ``∂_t \boldsymbol{p} = (\boldsymbol{p}⁺ - \boldsymbol{p}⁻) / Δt``
-# on the ocean grid, which forces the next ocean step.
+# Each coupled step advances the waves from ``N⁻`` to ``N⁺`` with the current at the start of the step.
+# Then `compute_pseudomomentum_tendency!` evaluates ``∂_t \boldsymbol{p} = (\boldsymbol{p}⁺ - \boldsymbol{p}⁻) / Δt``
+# on the ocean grid, the ocean takes a step over the same interval, and the Doppler velocity seen by the
+# waves is updated. Waves and current are then both at ``t + Δt``.
 
 Δt = 5minutes
 N⁻ = deepcopy(waves.action)
 coupling = waves.coupling
-
-function step_waves!(waves, N⁻, Δt)
-    copyto!(N⁻.data, waves.action.data)
-    time_step!(waves, Δt)
-    compute_pseudomomentum_tendency!(∂t_pu, ∂t_pv, waves.action, N⁻, Δt, coupling.depth, coupling.qtransform)
-    return nothing
-end
-
-step_waves!(waves, N⁻, Δt)
 
 # ## Energy
 #
@@ -106,24 +98,23 @@ column(field) = Array(interior(field, 1, 1, :))
 kinetic_energy() = sum((column(u) .^ 2 .+ column(v) .^ 2) ./ 2 .* Δz)
 work_density() = sum((column(u) .* column(∂t_pu) .+ column(v) .* column(∂t_pv)) .* Δz)
 
-# The ocean starts from rest and the waves from calm. Since the waves run one step ahead,
-# the wave energy recorded at time ``t`` is the wave energy at ``t + Δt``.
+# The ocean starts from rest and the waves from calm.
 
 diagnostics = (time=[0.0], wave_energy=[0.0], kinetic_energy=[0.0], work=[0.0])
 
-simulation = Simulation(ocean; Δt, stop_time=4days)
+# The `Simulation` advances the waves, and a callback advances the ocean after each wave step.
+# Because ``∂_t \boldsymbol{p}`` is constant over the ocean step, the trapezoidal rule integrates the work accurately.
 
-# The work done during each ocean step is evaluated with the trapezoidal rule, using the
-# velocity before the step (stored in `previous_work`) and after it.
-
-previous_work = Ref(0.0)
+simulation = Simulation(waves; Δt, stop_time=4days)
 
 function couple!(sim)
     iteration(sim) == 0 && return nothing # callbacks are also called when the simulation is initialized
-    work = diagnostics.work[end] + sim.Δt * (previous_work[] + work_density()) / 2
+    compute_pseudomomentum_tendency!(∂t_pu, ∂t_pv, waves.action, N⁻, sim.Δt, coupling.depth, coupling.qtransform)
+    work_before = work_density()
+    time_step!(ocean, sim.Δt)
+    work = diagnostics.work[end] + sim.Δt * (work_before + work_density()) / 2
     update_coupling!(waves)
-    step_waves!(waves, N⁻, sim.Δt)
-    previous_work[] = work_density()
+    copyto!(N⁻.data, waves.action.data)
 
     push!(diagnostics.time, time(sim))
     push!(diagnostics.wave_energy, total_deep_water_energy(waves.action; gravitational_acceleration=g))
@@ -138,7 +129,7 @@ progress(sim) = @info @sprintf("Time: %s, surface uᴸ: (%.3f, %.3f) m s⁻¹", 
                                u[1, 1, Nz], v[1, 1, Nz])
 add_callback!(simulation, progress, TimeInterval(12hours))
 
-simulation.output_writers[:velocities] = JLD2Writer(ocean, (; u, v),
+simulation.output_writers[:velocities] = JLD2Writer(waves, (; u, v),
                                                     filename = "wind_driven_inertial_oscillation.jld2",
                                                     schedule = TimeInterval(30minutes),
                                                     overwrite_files = true)

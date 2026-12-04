@@ -192,7 +192,10 @@ E = \int \left( \int_{-d}^{0} \tfrac{1}{2} |\boldsymbol{u}^L|^2 \, dz
 + \iint \sigma N \, d^2\boldsymbol{k} \right) d^2\boldsymbol{x} ,
 ```
 
-the sum of the mean-flow kinetic energy and the intrinsic wave energy.
+the sum of the mean-flow kinetic energy and the intrinsic wave energy (eq. 34 of [VannesteYoung2026](@citet)).
+The two parts exchange energy through ``\int \boldsymbol{u}^L \cdot \partial_t \boldsymbol{p} \, dz``,
+and forcing of the action, ``N^{\circ}``, supplies energy at the rate ``\iint \Omega N^{\circ} d^2\boldsymbol{k}``,
+which includes the Doppler contribution ``\iint \boldsymbol{k} \cdot \boldsymbol{U} N^{\circ} d^2\boldsymbol{k}``.
 The Eulerian-mean velocity is ``\boldsymbol{u}^E = \boldsymbol{u}^L - \boldsymbol{p}``,
 so ``\boldsymbol{p}`` plays the role of the Stokes drift.
 
