@@ -16,6 +16,10 @@ LinearWindInput(; rate=0) = LinearWindInput(source_parameter(rate))
 @inline source_split(source::LinearWindInput, state, fields, i, j, m, n) =
     @inbounds growth_split(source_value(source.rate, fields, i, j), fields.action[i, j, m, n])
 
+# The directional weights are averaged exactly over polar spectral cells for integer powers only
+validate_integer_spreading_power(p) = isinteger(p) ||
+    throw(ArgumentError("spreading_power must be an integer, but spreading_power = $p"))
+
 """
     ExponentialWindInput(; rate=0, direction=0, spreading_power=2)
 
@@ -30,6 +34,7 @@ end
 
 function ExponentialWindInput(; rate=0, direction=0, spreading_power=2)
     validate_nonnegative(; spreading_power)
+    validate_integer_spreading_power(spreading_power)
     return ExponentialWindInput(source_parameter(rate), source_parameter(direction), spreading_power)
 end
 
@@ -58,6 +63,7 @@ end
 function PowerLawWindInput(; rate=0, speed=1, direction=0, reference_speed=1, speed_power=1, spreading_power=2)
     validate_positive(; reference_speed)
     validate_nonnegative(; speed_power, spreading_power)
+    validate_integer_spreading_power(spreading_power)
     reference_speed, speed_power = promote(float(reference_speed), float(speed_power))
     return PowerLawWindInput(source_parameter(rate), source_parameter(speed), source_parameter(direction),
                              reference_speed, speed_power, spreading_power)

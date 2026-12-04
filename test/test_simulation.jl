@@ -57,7 +57,7 @@
         v = CenterField(grid)
         set!(u, (x, y, z) -> sin(2π * y / L))
         sources = PrecomputedSources(wind_input = PressureCorrelationInput(wind=15),
-                                     dissipation = LocalSaturationDissipation(),
+                                     dissipation = MeanSpectrumWhitecapping(),
                                      nonlinear = DiscreteInteractionApproximation())
 
         for model in (SpectralWaveModel(grid, spectral_grid; sources, timestepper=:SemiImplicitEuler),

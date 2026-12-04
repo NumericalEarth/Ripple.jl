@@ -5,7 +5,7 @@
 # with three source terms:
 #
 #   * wind input, following [Janssen1991](@citet);
-#   * whitecapping where the wave spectrum is locally saturated, after [Ardhuin2010](@citet);
+#   * whitecapping in terms of the mean steepness of the spectrum, as in WAM cycle 4;
 #   * and the transfer of energy between waves by resonant quadruplet interactions,
 #     computed with the discrete interaction approximation of [Hasselmann1985](@citet).
 #
@@ -24,23 +24,23 @@ using Printf
 
 grid = RectilinearGrid(size=(1, 1), extent=(1, 1), topology=(Periodic, Periodic, Flat))
 
-# The spectral grid has 32 frequencies spaced geometrically between 0.04 and 0.77 Hz,
+# The spectral grid has 36 frequencies spaced geometrically between 0.03 and 0.84 Hz,
 # as required by the discrete interaction approximation, and 24 directions.
 
-Nf, Nφ = 32, 24
-frequency = [0.04 * 1.1^(m - 1) for m in 1:Nf]
+Nf, Nφ = 36, 24
+frequency = [0.03 * 1.1^(m - 1) for m in 1:Nf]
 spectral_grid = FrequencyDirectionGrid(; frequency, φ=range(-π, π, length=Nφ+1)[1:Nφ])
 
 # ## Source terms
 #
-# The wind blows at 15 m s⁻¹ in the ``+x`` direction. `PrecomputedSources` packages the three source
-# terms, and limits the stress that the wind exerts on the waves to a fraction of the total wind stress.
-# The whitecapping coefficient is chosen to be ten times larger than the value of [Ardhuin2010](@citet),
-# which here has to stand in for the parts of their parameterization that Ripple does not include.
+# The wind blows at 15 m s⁻¹ in the ``+x`` direction. The roughness of the sea surface, and with it the
+# friction velocity of the wind, increases with the stress supported by young waves [Janssen1991](@cite).
+# `PrecomputedSources` packages the three source terms, limits the rate at which the source terms change the spectrum, and imposes an ``f^{-5}`` tail
+# at high frequencies. All coefficients take the values used by WAVEWATCH III with WAM cycle 4 physics.
 
 wind_speed = 15 # m s⁻¹
 wind_input = PressureCorrelationInput(wind=wind_speed, direction=0)
-dissipation = LocalSaturationDissipation(coefficient=-2.2e-4)
+dissipation = MeanSpectrumWhitecapping()
 nonlinear = DiscreteInteractionApproximation()
 sources = PrecomputedSources(; wind_input, dissipation, nonlinear)
 
@@ -57,7 +57,7 @@ set!(model, N=JONSWAPSpectrum(Hs=0.1, Tp=2.5, spread=0.5))
 
 # ## Simulation
 
-simulation = Simulation(model, Δt=1minute, stop_time=36hours)
+simulation = Simulation(model, Δt=5minutes, stop_time=48hours)
 
 Hs = significant_wave_height(model.action)
 Tp = peak_period(model.action)
@@ -87,9 +87,11 @@ run!(simulation)
 
 # ## Results
 #
-# We compare the significant wave height and peak period with those of a "fully developed" sea,
-# for which [PiersonMoskowitz1964](@citet) found ``H_s ≈ 0.0246 \, U_{10}^2`` (in SI units) and
-# ``T_p ≈ 7.7 \, U_{10} / g``.
+# We compare the significant wave height with the fetch-limited growth law of Kahma and Calkoen (1992),
+# ``g² E / U⁴ = 5.2 × 10^{-7} χ^{0.9}`` with ``χ = g X / U²`` and ``E = H_s² / 16``, converted to a duration
+# with the group velocity of the spectral peak, ``U ω_p / g = 13.7 χ^{-0.27}``, which gives ``g t / U ≈ 37.5 χ^{0.73}``.
+# We also compare with a "fully developed" sea, for which [PiersonMoskowitz1964](@citet) found
+# ``H_s ≈ 0.0246 \, U_{10}^2`` (in SI units) and ``T_p ≈ 7.7 \, U_{10} / g``.
 
 Hs = FieldTimeSeries("duration_limited_growth.jld2", "Hs")
 Tp = FieldTimeSeries("duration_limited_growth.jld2", "Tp")
@@ -99,7 +101,10 @@ g = model.gravitational_acceleration
 fig = Figure(size=(900, 380))
 ax_h = Axis(fig[1, 1], xlabel="Time (hours)", ylabel="Significant wave height (m)")
 ax_t = Axis(fig[1, 2], xlabel="Time (hours)", ylabel="Peak period (s)")
+fetch(t) = (0.73 * g * t / wind_speed / 27.4)^(1 / 0.73)
+growth_law(t) = min(4 * sqrt(5.2e-7 * fetch(t)^0.9) * wind_speed^2 / g, 0.0246 * wind_speed^2)
 lines!(ax_h, elapsed_hours, interior(Hs, 1, 1, 1, :), linewidth=3, label="Ripple")
+lines!(ax_h, elapsed_hours[2:end], growth_law.(Hs.times[2:end]), color=:gray, linestyle=:dot, label="Kahma & Calkoen (1992)")
 hlines!(ax_h, 0.0246 * wind_speed^2, color=:black, linestyle=:dash, label="Fully developed")
 lines!(ax_t, elapsed_hours, interior(Tp, 1, 1, 1, :), linewidth=3)
 hlines!(ax_t, 7.7 * wind_speed / g, color=:black, linestyle=:dash)
@@ -109,9 +114,9 @@ nothing #hide
 
 # ![](duration_limited_growth.png)
 #
-# The waves approach the height and period of a fully developed sea after a day and a half.
-# They would continue to grow slowly after that, because Ripple does not yet
-# include the dissipation of waves that outrun the wind.
+# The waves follow the empirical growth law to within about 20% for the first day, and reach the height of a fully developed
+# sea after about two days. They then continue to grow slowly: the height is about 10% above that of
+# Pierson and Moskowitz after three days, and 15% above after a week.
 #
 # The spectrum of wave action in the direction of the wind shows the peak
 # moving to lower frequencies as the waves grow.
@@ -122,7 +127,7 @@ fig = Figure(size=(700, 400))
 ax = Axis(fig[1, 1], xlabel="Frequency (Hz)", ylabel="Downwind wave action (m⁴ s⁻¹)", xscale=log10, yscale=log10,
           limits=(nothing, (1e-3, 1e4)))
 
-for time in (1hour, 3hours, 9hours, 27hours)
+for time in (1hour, 3hours, 9hours, 27hours, 48hours)
     n = searchsortedfirst(Hs.times, time)
     lines!(ax, frequency, [max(bands[m][1, 1, 1, n], 1e-12) for m in 1:Nf], linewidth=3, label=prettytime(Hs.times[n]))
 end

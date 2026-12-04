@@ -43,10 +43,10 @@ export
     SourceTermSet, PrecomputedSources, source_tendency, source_split, implicit_source_rate,
     RelaxationToSpectrum,
     LinearWindInput, ExponentialWindInput, PowerLawWindInput, WaveAgeWindInput,
-    BulkWindDrag, drag_coefficient, friction_velocity, PressureCorrelationInput,
+    BulkWindDrag, drag_coefficient, friction_velocity, PressureCorrelationInput, WaveSupportedRoughness,
     WhitecappingDissipation, DepthLimitedBreaking, FrequencyDissipation, WavenumberDissipation,
     BottomFriction, IceDamping, SwellDissipation,
-    LocalSaturationDissipation, MeanSpectrumWhitecapping,
+    MeanSpectrumWhitecapping, SourceLimiter, HighFrequencyTail,
     DiscreteInteractionApproximation, SymmetricQuadruplet,
 
     # Models

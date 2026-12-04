@@ -87,7 +87,7 @@ of [VannesteYoung2026](@citet) is computed by [`pseudomomentum_fields`](@ref) an
 
 ```jldoctest model
 wind_input = PressureCorrelationInput(wind=15)
-dissipation = LocalSaturationDissipation()
+dissipation = MeanSpectrumWhitecapping()
 nonlinear = DiscreteInteractionApproximation()
 sources = PrecomputedSources(; wind_input, dissipation, nonlinear)
 model = SpectralWaveModel(grid, spectral_grid; sources, timestepper=:SemiImplicitEuler)
@@ -100,9 +100,9 @@ PrecomputedSources
 | Source term | Description |
 |:------------|:------------|
 | [`PressureCorrelationInput`](@ref) | Wind input of [Janssen1991](@citet) |
-| [`LocalSaturationDissipation`](@ref) | Whitecapping where the local saturation exceeds a threshold, after [Ardhuin2010](@citet) |
-| [`MeanSpectrumWhitecapping`](@ref) | Whitecapping in terms of the mean steepness |
+| [`MeanSpectrumWhitecapping`](@ref) | Whitecapping in terms of the mean steepness, as in WAM cycle 4 |
 | [`DiscreteInteractionApproximation`](@ref) | Quadruplet interactions |
+| [`SourceLimiter`](@ref), [`HighFrequencyTail`](@ref) | Limiter and diagnostic tail used by `PrecomputedSources` with a `PressureCorrelationInput` |
 | [`LinearWindInput`](@ref), [`ExponentialWindInput`](@ref), [`PowerLawWindInput`](@ref), [`WaveAgeWindInput`](@ref) | Idealized growth at a prescribed rate |
 | [`WhitecappingDissipation`](@ref), [`DepthLimitedBreaking`](@ref), [`FrequencyDissipation`](@ref), [`WavenumberDissipation`](@ref), [`BottomFriction`](@ref), [`IceDamping`](@ref), [`SwellDissipation`](@ref) | Idealized damping at a prescribed rate |
 | [`RelaxationToSpectrum`](@ref) | Relaxation to a target spectrum |

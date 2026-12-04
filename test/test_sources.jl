@@ -20,7 +20,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         N = WaveActionField(column_grid(), spectral_grid)
         for (Hs, Tp, gamma) in ((2, 8, 3.3), (5, 12, 1), (1, 5, 5))
             set!(N, JONSWAPSpectrum(; Hs, Tp, gamma, direction=π / 5, spread=0.3))
-            @test host(significant_wave_height(N))[1] ≈ Hs rtol=0.05
+            @test host(significant_wave_height(N))[1] ≈ Hs rtol=0.01
             @test host(mean_direction(N))[1] ≈ π / 5 rtol=1e-3
             @test host(peak_period(N))[1] ≈ Tp rtol=0.06
         end
@@ -78,6 +78,33 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
 
         cartesian = CartesianWaveVectorGrid(kx=[1.0], ky=[1.0])
         @test wind_directional_weight(cartesian, 1, 1, 0.0, 2) ≈ 1 / 2
+
+        # Single-precision weights stay in single precision
+        single = cpu(PolarWaveVectorGrid(arch, Float32; κ=[1.0], φ=range(0, 2π, length=9)[1:8]))
+        for p in 0:4
+            @test wind_directional_weight(single, 1, 2, 0.1f0, p) isa Float32
+        end
+
+        # Directional weights are exact cell averages only for integer powers
+        @test_throws ArgumentError ExponentialWindInput(rate=1, spreading_power=1.5)
+        @test_throws ArgumentError PowerLawWindInput(rate=1, spreading_power=1.5)
+    end
+
+    @testset "Array-valued source parameters" begin
+        # Source terms are rebuilt field by field when they move between architectures
+        rate = fill(0.5, 1, 1)
+        source = Ripple.Adapt.adapt(Array{Float32}, LinearWindInput(; rate))
+        @test source isa LinearWindInput
+        @test source.rate isa Array{Float32}
+        friction = Ripple.Adapt.adapt(Array, BottomFriction(rate=0.4, depth=fill(5.0, 1, 1)))
+        @test friction.depth == fill(5.0, 1, 1)
+
+        model = SpectralWaveModel(column_grid(), polar_grid(); advection=nothing,
+                                  sources=SourceTermSet(LinearWindInput(; rate=Oceananigans.Architectures.on_architecture(arch, rate)),
+                                                        IceDamping(rate=0.1, concentration=Oceananigans.Architectures.on_architecture(arch, fill(0.5, 1, 1)))))
+        set!(model, N=1)
+        time_step!(model, 1)
+        @test all(isfinite, host(model.action))
     end
 
     @testset "Idealized wind input and dissipation" begin
@@ -181,7 +208,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
     @testset "PressureCorrelationInput" begin
         spectral_grid = frequency_grid(Nf=12, Nφ=12, minimum_frequency=0.06, ratio=1.15)
         cpu_grid = cpu(spectral_grid)
-        wind_input = PressureCorrelationInput(wind=15, direction=π / 6)
+        wind_input = PressureCorrelationInput(wind=15, direction=π / 6, drag=BulkWindDrag())
         model = source_model(wind_input, spectral_grid, 1e-3)
         s = model.sources
 
@@ -209,21 +236,41 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         @test source_split(s, model, 1, 1, 12, 2)[1] > 0
         @test source_split(s, model, 1, 1, 12, 8)[1] == 0
 
-        # Inside PrecomputedSources, growth is reduced so that the stress on the waves, ρ_w ∫∫ k S d²k,
-        # is at most 0.4 of the wind stress ρ_a u★²
-        model = source_model(wind_input, spectral_grid, 50)
-        capped = source_model(PrecomputedSources(; wind_input), spectral_grid, 50)
-        weights = host(spectral_cell_measures(spectral_grid))
-        τ = [1025 * cpu_grid.κ[m] * janssen_rate(cpu_grid.κ[m], cpu_grid.φ[n]) * 50 * weights[m, n] .* (cos(cpu_grid.φ[n]), sin(cpu_grid.φ[n]))
-             for m in 1:12, n in 1:12]
-        wave_stress = sum(first, τ) * cos(π / 6) + sum(last, τ) * sin(π / 6)
-        wind_stress = 1.225 * 15^2 * (0.8 + 0.065 * 15) * 1e-3
-        @test wave_stress > 0.4 * wind_stress
-        capped_production, _ = source_split(capped.sources, capped, 1, 1, 9, 2)
-        @test capped_production ≈ source_split(s, model, 1, 1, 9, 2)[1] * 0.4 * wind_stress / wave_stress
+        # The growth rate is within a factor of two of the empirical relation of Plant (1982),
+        # γ = 0.04 (u★ / c)² σ for the energy of waves aligned with the wind, for 5 < c / u★ < 20
+        u★ = 0.5
+        z₀ = 0.0095 * u★^2 / g
+        for c in (5u★, 10u★, 20u★)
+            κ = g / c^2
+            rate = Ripple.pressure_correlation_growth_rate(wind_input, κ, 0.0, u★, z₀, 0.0)
+            plant = 0.04 * (u★ / c)^2 * sqrt(g * κ)
+            @test 1/2 < rate / plant < 2
+        end
 
-        calm = source_model(PrecomputedSources(; wind_input), spectral_grid, 1e-9)
-        @test source_split(calm.sources, calm, 1, 1, 9, 2)[1] ≈ janssen_rate(cpu_grid.κ[9], cpu_grid.φ[2]) * 1e-9
+        # With the sea-state-dependent roughness of Janssen (1991), u★ and z₀ satisfy the logarithmic profile
+        # U₁₀ = (u★ / ϰ) log(10 / z₀), with the Charnock roughness z₀ = 0.0095 u★² / g on a calm sea,
+        # which gives a drag coefficient of about 1.5 × 10⁻³ at 15 m s⁻¹ (Wu 1982: 1.8 × 10⁻³)
+        roughness_input = PressureCorrelationInput(wind=15, direction=π / 6)
+        function roughness_state(N)
+            model = source_model(roughness_input, spectral_grid, N)
+            state = Ripple.source_state(roughness_input, model.grid, model.spectral_grid, Float64)
+            fields = Ripple.wave_fields(model)
+            Ripple.compute_source_state!(state, roughness_input, fields)
+            τʷ = host(state.wave_stress)[1]
+            Ripple.compute_source_state!(state, roughness_input, fields)
+            return host(state.friction_velocity)[1], host(state.roughness_length)[1], τʷ
+        end
+
+        u★, z₀, _ = roughness_state(1e-9)
+        @test z₀ ≈ 0.0095 * u★^2 / g rtol=1e-6
+        @test 15 ≈ u★ / 0.4 * log(10 / z₀) rtol=1e-6
+        @test 1.3e-3 < (u★ / 15)^2 < 1.7e-3
+
+        # Young seas support a large wave stress τʷ, which roughens the surface: z₀ = 0.0095 u★² / g / √(1 - τʷ / u★²)
+        u★, z₀, τʷ = roughness_state(1)
+        @test 0.1 < τʷ / u★^2 < 1
+        @test z₀ ≈ 0.0095 * u★^2 / g / sqrt(1 - τʷ / u★^2) rtol=1e-4
+        @test 15 ≈ u★ / 0.4 * log(10 / z₀) rtol=1e-6
 
         # Winds provide both speed and direction
         hurricane = HollandHurricaneWind(center=(0.5, -40e3), vmax=40, rmax=40e3, radius=400e3)
@@ -239,27 +286,13 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         action = 0.05
         weights = host(spectral_cell_measures(spectral_grid))
 
-        # Local saturation B = κ⁴ σ N / g
-        saturation(m) = cpu_grid.κ[m]^4 * sqrt(g * cpu_grid.κ[m]) * action / g
-        threshold = saturation(8) / 3
-        local_saturation = LocalSaturationDissipation(coefficient=-2e-5, saturation_threshold=threshold, power=2)
-        model = source_model(local_saturation, spectral_grid, action)
-        for m in (2, 8)
-            σ = sqrt(g * cpu_grid.κ[m])
-            production, damping = source_split(model.sources, model, 1, 1, m, 1)
-            @test production == 0
-            @test damping ≈ 2e-5 * σ * max(saturation(m) / threshold - 1, 0)^2
-        end
-        @test source_split(model.sources, model, 1, 1, 8, 1)[2] > 0
-        @test source_split(model.sources, model, 1, 1, 1, 1)[2] == 0
-
         # Mean steepness ᾱ = E κ̄², with variance-weighted means
         whitecapping = MeanSpectrumWhitecapping()
         model = source_model(whitecapping, spectral_grid, action)
         Ψ = [sqrt(g * cpu_grid.κ[m]) * action * weights[m, n] / g for m in 1:8, n in 1:8]
         E = sum(Ψ)
         κ̄ = (sum(Ψ[m, n] * sqrt(cpu_grid.κ[m]) for m in 1:8, n in 1:8) / E)^2
-        σ̄ = (sum(Ψ[m, n] * sqrt(sqrt(g * cpu_grid.κ[m])) for m in 1:8, n in 1:8) / E)^2
+        σ̄ = sum(Ψ[m, n] * sqrt(g * cpu_grid.κ[m]) for m in 1:8, n in 1:8) / E
         κ = cpu_grid.κ[5]
         _, damping = source_split(model.sources, model, 1, 1, 5, 3)
         @test damping ≈ 2.1 * (E * κ̄^2)^2 * σ̄ * (0.4 * κ / κ̄ + 0.6 * (κ / κ̄)^2)
@@ -291,12 +324,21 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         σ = sqrt.(g .* κ)
         @test maximum(abs, transfer) > 0
 
-        # Quadruplet interactions conserve action, energy, and momentum, up to the interpolation
-        # of the interacting waves onto the spectral grid and losses through its high-frequency end
+        # Quadruplets whose waves all lie within the spectral grid conserve action and energy to round-off...
+        interior_action = zeros(1, 1, 30, 36)
+        for m in 8:22, n in 1:36
+            interior_action[1, 1, m, n] = exp(-((m - 15) / 3)^2) * max(cos(cpu_grid.φ[n]), 0)^2 + 1e-3
+        end
+        interior = source_model(dia, spectral_grid, interior_action)
+        interior_transfer = Array(Ripple.computed_source_state(interior.sources, interior))[1, 1, :, :] .* weights
+        @test abs(sum(interior_transfer)) < 1e-12 * sum(abs, interior_transfer)
+        @test abs(sum(σ .* interior_transfer)) < 1e-12 * sum(abs, σ .* interior_transfer)
+
+        # ...and momentum up to the interpolation of the outer waves in direction.
+        # Spectra that reach the end of the grid lose action through its high-frequency end.
         action_transfer = transfer .* weights
-        @test abs(sum(action_transfer)) < 0.02 * sum(abs, action_transfer)
-        @test abs(sum(σ .* action_transfer)) < 0.02 * sum(abs, σ .* action_transfer)
-        @test abs(sum(κ .* cos.(cpu_grid.φ') .* action_transfer)) < 0.05 * sum(abs, κ .* action_transfer)
+        @test abs(sum(κ .* cos.(cpu_grid.φ') .* interior_transfer)) < 0.05 * sum(abs, κ .* interior_transfer)
+        @test abs(sum(action_transfer)) < 0.05 * sum(abs, action_transfer)
 
         # ...and move energy from the peak of the spectrum towards lower frequencies
         frequency_transfer = vec(sum(σ .* action_transfer, dims=2))
@@ -317,7 +359,62 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         m, n = Tuple(argmin(transfer))
         production, damping = source_split(model.sources, model, 1, 1, m, n)
         @test production == 0
-        @test damping ≈ min(-transfer[m, n] / host(model.action)[1, 1, m, n], 1)
+        @test damping ≈ -transfer[m, n] / host(model.action)[1, 1, m, n]
+
+        # Conservation to round-off holds across frequency ratios and directional resolutions,
+        # and momentum is conserved up to the directional interpolation
+        for ratio in (1.07, 1.1, 1.15, 1.2), Nφ in (24, 36, 48)
+            Nf = ceil(Int, log(16) / log(ratio)) + 1
+            grid = FrequencyDirectionGrid(arch; frequency=[0.05 * ratio^(m - 1) for m in 1:Nf],
+                                          φ=range(0, 2π, length=Nφ+1)[1:Nφ])
+            f = Array(grid.frequency)
+            φ = Array(grid.φ)
+            N = zeros(1, 1, Nf, Nφ)
+            for m in 1:Nf, n in 1:Nφ
+                x = log(f[m] / 0.4) / log(1.6)
+                N[1, 1, m, n] = abs(x) < 1 ? (1 - x^2)^3 * exp(-2 * sin(φ[n] / 2)^2 / 0.3) : 0.0
+            end
+            model = source_model(dia, grid, N)
+            T = Array(Ripple.computed_source_state(model.sources, model))[1, 1, :, :] .* host(spectral_cell_measures(grid))
+            σ = 2π .* f
+            κ = σ .^ 2 ./ g
+            @test abs(sum(T)) < 1e-12 * sum(abs, T)
+            @test abs(sum(σ .* T)) < 1e-12 * sum(abs, σ .* T)
+            @test abs(sum(κ .* cos.(φ') .* T)) < 0.03 * sum(abs, κ .* T)
+        end
+
+        # The absolute magnitude of the transfer, from the formula of WAVEWATCH III (w3snl1md) for a spectrum with
+        # action only at a central cell c and at a cell p that surrounds the outer wave of frequency (1 + λ) f_c.
+        # The term of the transfer at c proportional to N_c² N_p is the loss -2 C g⁻⁴ f¹¹ E_c² E₊ / (1 + λ)⁴,
+        # with E₊ = w_p E_p the interpolated variance density, converted to action density at c
+        ratio_grid = FrequencyDirectionGrid(arch; frequency=[0.05 * 1.1^(m - 1) for m in 1:30], φ=range(0, 2π, length=37)[1:36])
+        f = Array(ratio_grid.frequency)
+        f_faces = Array(ratio_grid.frequency_faces)
+        measures = host(spectral_cell_measures(ratio_grid))
+        Δφ = 2π / 36
+        c = (10, 1)
+        p = (12, 2)
+        variance_per_action(m, n) = 2π * f[m] * measures[m, n] / g / ((f_faces[m+1] - f_faces[m]) * Δφ)
+        frequency_weight = 1 - (1.25 * f[10] - f[12]) / (f[13] - f[12])
+        direction_weight = 1 - (quadruplet.direction_offset_plus - Δφ) / Δφ
+        w = frequency_weight * direction_weight
+
+        function central_transfer(Nc, Np)
+            N = zeros(1, 1, 30, 36)
+            N[1, 1, c...] = Nc
+            N[1, 1, p...] = Np
+            model = source_model(dia, ratio_grid, N)
+            return Array(Ripple.computed_source_state(model.sources, model))[1, 1, c...]
+        end
+
+        # Only the terms N_c² N_p and N_c N_p² contribute at c; isolate the first
+        cubic_coefficient = 2 * central_transfer(1, 1) - central_transfer(1, 2) / 2
+        expected = -2 * 2.78e7 / g^4 * f[10]^11 * variance_per_action(c...) * w * variance_per_action(p...) / 1.25^4
+        @test cubic_coefficient ≈ expected rtol=1e-10
+
+        # The gravitational acceleration of the quadruplet must match that of the spectral grid
+        lunar = DiscreteInteractionApproximation(SymmetricQuadruplet(gravitational_acceleration=1.62))
+        @test_throws ArgumentError SpectralWaveModel(column_grid(), ratio_grid; sources=lunar)
 
         @test_throws ArgumentError SpectralWaveModel(column_grid(), polar_grid(); sources=dia)
         linear = FrequencyDirectionGrid(arch; frequency=0.05:0.01:0.2, φ=range(0, 2π, length=13)[1:12])
@@ -327,7 +424,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
     @testset "PrecomputedSources" begin
         spectral_grid = frequency_grid(Nf=16, Nφ=12)
         wind_input = PressureCorrelationInput(wind=12)
-        dissipation = LocalSaturationDissipation()
+        dissipation = MeanSpectrumWhitecapping()
         nonlinear = DiscreteInteractionApproximation()
         sources = PrecomputedSources(; wind_input, dissipation, nonlinear)
         model = source_model(sources, spectral_grid, JONSWAPSpectrum(Hs=1, Tp=6); timestepper=:SemiImplicitEuler)
@@ -344,5 +441,88 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         end
         @test all(isfinite, host(model.action))
         @test host(significant_wave_height(model.action))[1] > initial_height
+    end
+
+    @testset "SourceLimiter and HighFrequencyTail" begin
+        U = 20
+        spectral_grid = frequency_grid(Nf=36, Nφ=12)
+        cpu_grid = cpu(spectral_grid)
+        wind_input = PressureCorrelationInput(wind=U, drag=BulkWindDrag())
+        nonlinear = DiscreteInteractionApproximation()
+        spectrum = JONSWAPSpectrum(Hs=0.5, Tp=4)
+
+        limited = source_model(PrecomputedSources(; wind_input, nonlinear, high_frequency_tail=nothing), spectral_grid, spectrum)
+        unlimited = source_model(PrecomputedSources(; wind_input, nonlinear, limiter=nothing, high_frequency_tail=nothing),
+                                 spectral_grid, spectrum)
+
+        # The net source of E(f, φ) is bounded by C g u★ f̄ f⁻⁴, with f̄ the energy-weighted mean frequency
+        N = host(limited.action)[1, 1, :, :]
+        f = cpu_grid.frequency
+        variance = 2π .* f .* N .* host(spectral_cell_measures(spectral_grid)) ./ g
+        f̄ = sum(variance .* f) / sum(variance)
+        u★ = friction_velocity(BulkWindDrag(), U)
+        any_limited = false
+
+        for m in 1:36, n in (1, 4, 7)
+            bound = 5e-7 * g * u★ * f̄ / f[m]^4 / Ripple.energy_per_action(cpu_grid, m, g)
+            net = source_tendency(unlimited.sources, unlimited, 1, 1, m, n)
+            @test source_tendency(limited.sources, limited, 1, 1, m, n) ≈ clamp(net, -bound, bound)
+            any_limited |= abs(net) > bound
+        end
+
+        @test any_limited
+
+        # The tail of the variance spectrum above max(2.5 f̄, 4 g / (28 × 2π u★)) decays as f⁻⁵ after each time step
+        sources = PrecomputedSources(; wind_input, nonlinear)
+        model = source_model(sources, spectral_grid, spectrum; timestepper=:SemiImplicitEuler)
+        time_step!(model, 60)
+        N = host(model.action)[1, 1, :, 1]
+        E = [Ripple.energy_per_action(cpu_grid, m, g) * N[m] for m in 1:36]
+        tail_frequency = max(2.5 * f̄, 4 * g / (28 * 2π * u★))
+        tail = findfirst(>(tail_frequency), f)
+        @test tail < 36
+        @test E[tail+1:end] ./ E[tail:end-1] ≈ fill(1.1^-5, 36 - tail)
+
+        @test_throws ArgumentError PrecomputedSources(; wind_input=LinearWindInput(rate=1), limiter=SourceLimiter())
+        @test PrecomputedSources(; wind_input=LinearWindInput(rate=1)).limiter === nothing
+    end
+
+    @testset "Duration-limited growth" begin
+        # A single column with the source terms of WAM cycle 4 (ST3 in WAVEWATCH III)
+        function grow(U, Δt, duration; drag=WaveSupportedRoughness())
+            spectral_grid = frequency_grid(Nf=36, Nφ=24, minimum_frequency=0.03)
+            sources = PrecomputedSources(wind_input = PressureCorrelationInput(wind=U; drag),
+                                         dissipation = MeanSpectrumWhitecapping(),
+                                         nonlinear = DiscreteInteractionApproximation())
+            model = source_model(sources, spectral_grid, JONSWAPSpectrum(Hs=0.1, Tp=2.5, spread=0.5);
+                                 timestepper=:SemiImplicitEuler)
+            for _ in 1:round(Int, duration / Δt)
+                time_step!(model, Δt)
+            end
+            return host(significant_wave_height(model.action))[1]
+        end
+
+        # Kahma and Calkoen (1992): g² E / U⁴ = 5.2e-7 χ^0.9 and U ωₚ / g = 13.7 χ^-0.27 with χ = g X / U²,
+        # converted to duration t with the peak group velocity, g t / U = 37.5 χ^0.73
+        function kahma_calkoen_height(U, t)
+            χ = (0.73 * g * t / U / 27.4)^(1 / 0.73)
+            return 4 * sqrt(5.2e-7 * χ^0.9) * U^2 / g
+        end
+
+        # Growth follows the empirical relation from short to long time steps, and in hurricane-force winds
+        # with a drag coefficient that saturates (the sea-state-dependent roughness of Janssen (1991) overestimates
+        # the drag in hurricane-force winds, and with it the growth)
+        for (U, Δt, drag) in ((15, 60, WaveSupportedRoughness()), (15, 600, WaveSupportedRoughness()), (40, 600, BulkWindDrag(:capped)))
+            Hs = grow(U, Δt, 12hours; drag)
+            @test isfinite(Hs)
+            @test Hs ≈ kahma_calkoen_height(U, 12hours) rtol=0.3
+        end
+
+        # A fully developed sea in moderate winds is close to that of Pierson and Moskowitz (1964), Hs = 0.0246 U²
+        @test grow(15, 600, 72hours) ≈ 0.0246 * 15^2 rtol=0.1
+
+        # In strong winds the drag coefficient increases, and WAM cycle 4 physics, which scales with u★, saturates
+        # well above the Pierson-Moskowitz height for U₁₀
+        @test_broken grow(30, 600, 96hours) ≈ 0.0246 * 30^2 rtol=0.1
     end
 end

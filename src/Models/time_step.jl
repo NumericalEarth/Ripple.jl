@@ -6,6 +6,7 @@ Step the wave action of `model` forward by `Δt`.
 function TimeSteppers.time_step!(model::SpectralWaveModel, Δt; callbacks=[])
     Δt > 0 || throw(ArgumentError("the time step must be positive"))
     step_action!(model, model.timestepper, convert(eltype(model), Δt))
+    apply_source_constraints!(model.sources, model.source_state, wave_fields(model))
     apply_propagation_smoothing!(model, model.propagation_smoothing, Δt)
     tick!(model.clock, Δt)
     return nothing
