@@ -189,4 +189,187 @@
         @test size(immersed.coupling.depth) == (4, 3)
         @test all(0 .< Array(immersed.coupling.depth) .<= 2)
     end
+
+    @testset "Velocities on staggered grids" begin
+        # Face-located velocities that vary along their staggered direction are interpolated to cell centers
+        Nx = 8
+        grid = RectilinearGrid(arch; size=(Nx, Nx, 2), halo=(3, 3, 3), x=(0, L), y=(0, L), z=(-100, 0),
+                               topology=(Periodic, Periodic, Bounded))
+        spectral_grid = polar_grid(Nκ=2, Nφ=8)
+        u = XFaceField(grid)
+        v = YFaceField(grid)
+        set!(u, (x, y, z) -> 1 + sin(2π * x / L))
+        set!(v, (x, y, z) -> 2 + cos(2π * y / L))
+        model = SpectralWaveModel(grid, spectral_grid; velocities=(; u, v))
+
+        # The average of the two faces of each cell
+        x = Array(xnodes(grid, Center()))
+        y = Array(ynodes(grid, Center()))
+        Ux = Array(Ripple.horizontal_interior(model.coupling.Ux, grid))
+        Uy = Array(Ripple.horizontal_interior(model.coupling.Uy, grid))
+        @test Ux[:, 1, 1] ≈ @. 1 + sin(2π * x / L) * cos(π / Nx)
+        @test Uy[1, :, 2] ≈ @. 2 + cos(2π * y / L) * cos(π / Nx)
+    end
+
+    @testset "Current gradients at boundaries" begin
+        # Linear currents have uniform gradients, including next to Bounded boundaries
+        α, β = 1e-4, -3e-5
+        grid = RectilinearGrid(arch; size=(8, 6, 2), halo=(3, 3, 3), x=(0, L), y=(0, L), z=(-100, 0),
+                               topology=(Bounded, Bounded, Bounded))
+        spectral_grid = polar_grid(Nκ=2, Nφ=8)
+        u = CenterField(grid)
+        v = CenterField(grid)
+        set!(u, (x, y, z) -> α * x + β * y)
+        set!(v, (x, y, z) -> β * x - α * y)
+        model = SpectralWaveModel(grid, spectral_grid; velocities=(; u, v))
+        coupling = model.coupling
+        @test all(Array(coupling.∂xUx) .≈ α)
+        @test all(Array(coupling.∂yUx) .≈ β)
+        @test all(Array(coupling.∂xUy) .≈ β)
+        @test all(Array(coupling.∂yUy) .≈ -α)
+    end
+
+    @testset "Refraction by a uniform current gradient" begin
+        # Rays obey k̇ = -(∇U)ᵀ k, so that κ̇ = k̂ ⋅ k̇ and φ̇ = (k × k̇) ⋅ ẑ / κ², and the wave action obeys
+        #     ∂t N = -(1/κ) ∂κ (κ κ̇ N) - ∂φ (φ̇ N).
+        # We prescribe a velocity gradient that varies with κ, as the gradient of the Doppler velocity does.
+        grid = RectilinearGrid(arch; size=(1, 1, 2), halo=(1, 1, 1), x=(0, 1), y=(0, 1), z=(-1, 0),
+                               topology=(Periodic, Periodic, Bounded))
+        Nκ, Nφ = 48, 64
+        κ₀ = 0.1
+        spectral_grid = PolarWaveVectorGrid(arch; κ=range(0.05, 0.15, length=Nκ), φ=range(0, 2π, length=Nφ+1)[1:Nφ])
+        u = CenterField(grid)
+        v = CenterField(grid)
+        model = SpectralWaveModel(grid, spectral_grid; velocities=(; u, v), horizontal_advection=nothing)
+
+        action(κ, φ) = exp(-(κ - κ₀)^2 / (2 * 0.015^2)) * (1 + 0.5 * cos(φ - 1))
+        set!(model, N=(x, y, kx, ky) -> action(hypot(kx, ky), atan(ky, kx)))
+
+        ∇U(κ) = [1.0 0.7; -0.4 -0.6] .* (κ / κ₀)^2 # ∇U[a, b] = ∂ₐ U_b
+        κ = Array(spectral_grid.κ)
+        on_arch(a) = Oceananigans.Architectures.on_architecture(arch, a)
+        coupling = model.coupling
+        for (gradient, a, b) in ((coupling.∂xUx, 1, 1), (coupling.∂yUx, 2, 1), (coupling.∂xUy, 1, 2), (coupling.∂yUy, 2, 2))
+            copyto!(gradient, on_arch(reshape([∇U(κ[m])[a, b] for m in 1:Nκ], 1, 1, Nκ)))
+        end
+
+        function ray_velocities(κ, φ)
+            k = κ .* [cos(φ), sin(φ)]
+            k̇ = -∇U(κ) * k
+            κ̇ = (k[1] * k̇[1] + k[2] * k̇[2]) / κ
+            φ̇ = (k[1] * k̇[2] - k[2] * k̇[1]) / κ^2
+            return κ̇, φ̇
+        end
+
+        κ_flux(κ, φ) = κ * ray_velocities(κ, φ)[1] * action(κ, φ)
+        φ_flux(κ, φ) = ray_velocities(κ, φ)[2] * action(κ, φ)
+        h = 1e-6
+        tendency(κ, φ) = -(κ_flux(κ + h, φ) - κ_flux(κ - h, φ)) / (2h * κ) - (φ_flux(κ, φ + h) - φ_flux(κ, φ - h)) / 2h
+
+        compute_tendencies!(model)
+        G = host(model.tendencies)[1, 1, :, :]
+        φ = Array(spectral_grid.φ)
+        expected = [tendency(κ[m], φ[n]) for m in 1:Nκ, n in 1:Nφ]
+        # Wavenumbers away from the ends of the grid, through which there is no flux
+        interior_κ = 4:Nκ-3
+        @test maximum(abs, G[interior_κ, :] .- expected[interior_κ, :]) < 0.005 * maximum(abs, expected)
+
+        # Refraction conserves action
+        @test abs(total_action(model.tendencies)) < 1e-10 * maximum(abs, expected)
+    end
+
+    @testset "Packets on a sheared current at oblique angles" begin
+        # Wave packets move at cᵍ k̂ + U + (k ⋅ ∂κU) k̂ along both x and y
+        u₀, v₀, δ = 0.6, -0.8, 10.0
+        Nx = 48
+        z_faces = -H .* (1 .- (0:16) ./ 16) .^ 3
+        grid = RectilinearGrid(arch; size=(Nx, Nx, 16), halo=(3, 3, 3), x=(0, L), y=(0, L), z=z_faces,
+                               topology=(Periodic, Periodic, Bounded))
+        spectral_grid = polar_grid(Nκ=2, Nφ=8, κ=[0.05, 0.1])
+        u = CenterField(grid)
+        v = CenterField(grid)
+        set!(u, (x, y, z) -> u₀ * exp(z / δ))
+        set!(v, (x, y, z) -> v₀ * exp(z / δ))
+        model = SpectralWaveModel(grid, spectral_grid; velocities=(; u, v), timestepper=:RK3)
+
+        x₀ = y₀ = L / 4
+        set!(model, N=(x, y, kx, ky) -> exp(-((x - x₀)^2 + (y - y₀)^2) / (2 * (L / 16)^2)))
+        steps, Δt = 60, 10
+        for _ in 1:steps
+            time_step!(model, Δt)
+        end
+
+        x = Array(xnodes(grid, Center()))
+        y = Array(ynodes(grid, Center()))
+        N = host(model.action)
+        cx = Array(model.group_velocity.x)
+        cy = Array(model.group_velocity.y)
+        coupling_field(a) = Array(Ripple.horizontal_interior(a, grid))[1, 1, :]
+        Ux, Uy = coupling_field(model.coupling.Ux), coupling_field(model.coupling.Uy)
+        ∂κUx, ∂κUy = coupling_field(model.coupling.∂κUx), coupling_field(model.coupling.∂κUy)
+        κ = Array(spectral_grid.κ)
+        φ = Array(spectral_grid.φ)
+
+        for m in 1:2, n in (2, 3, 6)
+            k̂ = (cos(φ[n]), sin(φ[n]))
+            radial = κ[m] * (k̂[1] * ∂κUx[m] + k̂[2] * ∂κUy[m])
+            @test abs(radial) > 0.02
+            speed_x = cx[m, n] + Ux[m] + radial * k̂[1]
+            speed_y = cy[m, n] + Uy[m] + radial * k̂[2]
+            Nx_profile = dropdims(sum(N[:, :, m, n], dims=2), dims=2)
+            Ny_profile = dropdims(sum(N[:, :, m, n], dims=1), dims=1)
+            Δx = mod(periodic_centroid(x, Nx_profile, L) - x₀ + L / 2, L) - L / 2
+            Δy = mod(periodic_centroid(y, Ny_profile, L) - y₀ + L / 2, L) - L / 2
+            @test Δx / (steps * Δt) ≈ speed_x atol=0.01
+            @test Δy / (steps * Δt) ≈ speed_y atol=0.01
+        end
+    end
+
+    @testset "Wavenumber derivative of the pseudomomentum Doppler velocity" begin
+        grid = RectilinearGrid(arch; size=(2, 2), halo=(1, 1), x=(0, 2), y=(0, 2), topology=(Periodic, Periodic, Flat))
+        vertical_grid = RectilinearGrid(arch; size=(2, 2, 16), halo=(1, 1, 1), x=(0, 2), y=(0, 2), z=(-4, 0),
+                                        topology=(Periodic, Periodic, Bounded))
+        spectral_grid = PolarWaveVectorGrid(arch; κ=[0.3, 0.6, 1.2], φ=range(0, 2π, length=9)[1:8])
+        model = SpectralWaveModel(grid, spectral_grid; velocities=PseudomomentumVelocities(q_grid=vertical_grid),
+                                   advection=nothing)
+        set!(model, N=(x, y, kx, ky) -> 1 + kx + 0.3ky)
+        coupling = model.coupling
+
+        # ∂κU is the finite difference of U(κ) = Σ overlap(κ, κ′) N(k′) k′ dk′ with respect to κ
+        qtransform = coupling.qtransform
+        z_faces = Array(qtransform.z_faces)
+        κ = Array(spectral_grid.κ)
+        d = coupling.depth
+        h = 1e-6
+        overlap(κ_target, m′) = Ripple.q_overlap(qtransform, z_faces, [κ; κ_target], 4, m′, d)[1]
+        ∂κ_overlap = [(overlap(κ[m] + h, m′) - overlap(κ[m] - h, m′)) / 2h for m in 1:3, m′ in 1:3]
+
+        N = host(model.action)[1, 1, :, :]
+        kx_measure = Array(coupling.tables.kx_measure)
+        ky_measure = Array(coupling.tables.ky_measure)
+        ∂κUx = [sum(∂κ_overlap[m, m′] * N[m′, n] * kx_measure[m′, n] for m′ in 1:3, n in 1:8) for m in 1:3]
+        ∂κUy = [sum(∂κ_overlap[m, m′] * N[m′, n] * ky_measure[m′, n] for m′ in 1:3, n in 1:8) for m in 1:3]
+        @test maximum(abs, ∂κUx) > 0
+        @test Array(Ripple.horizontal_interior(coupling.∂κUx, grid))[1, 1, :] ≈ ∂κUx rtol=1e-5
+        @test Array(Ripple.horizontal_interior(coupling.∂κUy, grid))[1, 1, :] ≈ ∂κUy rtol=1e-5
+    end
+
+    @testset "Horizontally one-dimensional models" begin
+        spectral_grid = polar_grid(Nκ=2, Nφ=8)
+        for (topology, coordinates) in (((Periodic, Flat, Flat), (; x=(0, L))), ((Flat, Bounded, Flat), (; y=(0, L))))
+            grid = RectilinearGrid(arch; size=8, halo=3, topology, coordinates...)
+            model = SpectralWaveModel(grid, spectral_grid; depth=50, velocities=PseudomomentumVelocities())
+            q_grid = model.coupling.qtransform.grid
+            @test size(q_grid)[1:2] == size(grid)[1:2]
+            @test Oceananigans.Grids.topology(q_grid)[1:2] == topology[1:2]
+            set!(model, N=1)
+            time_step!(model, 1)
+            @test all(isfinite, host(model.action))
+        end
+    end
+
+    @testset "Curvilinear grids are not supported" begin
+        grid = LatitudeLongitudeGrid(arch; size=(16, 8), longitude=(0, 60), latitude=(-30, 30), topology=(Periodic, Bounded, Flat))
+        @test_throws ArgumentError SpectralWaveModel(grid, polar_grid())
+    end
 end

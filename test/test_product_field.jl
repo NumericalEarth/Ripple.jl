@@ -55,4 +55,16 @@
     @test eltype(similar(N, Float32)) === Float32
 
     @test_throws ArgumentError set!(N, zeros(2, 2, 2, 2))
+
+    # Horizontally one-dimensional grids with a resolved vertical dimension
+    spectral_grid = polar_grid(Nκ=2, Nφ=4)
+    for (topology, coordinates) in (((Flat, Periodic, Bounded), (; y=(0, 1), z=(-1, 0))),
+                                    ((Periodic, Flat, Bounded), (; x=(0, 1), z=(-1, 0))))
+        grid = RectilinearGrid(arch; size=(8, 2), halo=(3, 3), topology, coordinates...)
+        model = SpectralWaveModel(grid, spectral_grid)
+        set!(model, N=(x, y, kx, ky) -> 1 + x + 2y + kx)
+        ξ = topology[1] === Flat ? Array(ynodes(grid, Center())) .* 2 : Array(xnodes(grid, Center()))
+        kx, _ = Ripple.k_components(Oceananigans.Architectures.on_architecture(CPU(), spectral_grid), 2, 1)
+        @test vec(host(model.action)[:, :, 2, 1]) ≈ @. 1 + ξ + kx
+    end
 end
