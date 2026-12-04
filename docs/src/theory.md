@@ -67,7 +67,7 @@ H_s = 4 \sqrt{\frac{1}{g} \int \sigma N \, d^2\boldsymbol{k}} ,
 
 and so that the pseudomomentum ``\boldsymbol{p}`` defined below is the Stokes drift
 of the wave field in the limit of weak currents. Diagnostics, initial conditions, and the
-source terms `PressureCorrelationInput`, `LocalSaturationDissipation`,
+source terms `PressureCorrelationInput`,
 `MeanSpectrumWhitecapping`, `DepthLimitedBreaking`, and
 `DiscreteInteractionApproximation` all use this convention.
 

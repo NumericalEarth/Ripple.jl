@@ -97,7 +97,6 @@ PrecomputedSources
 | Source term | Description |
 |:------------|:------------|
 | [`PressureCorrelationInput`](@ref) | Wind input of [Janssen1991](@citet) |
-| [`LocalSaturationDissipation`](@ref) | Whitecapping where the local saturation exceeds a threshold, after [Ardhuin2010](@citet) |
 | [`MeanSpectrumWhitecapping`](@ref) | Whitecapping in terms of the mean steepness, as in WAM cycle 4 |
 | [`DiscreteInteractionApproximation`](@ref) | Quadruplet interactions |
 | [`SourceLimiter`](@ref), [`HighFrequencyTail`](@ref) | Limiter and diagnostic tail used by `PrecomputedSources` with a `PressureCorrelationInput` |
