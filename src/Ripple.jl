@@ -70,8 +70,8 @@ using Oceananigans.Grids: Grids, AbstractGrid, RectilinearGrid, Center, Face, Pe
                           column_depthᶜᶜᵃ
 using Oceananigans.OutputWriters: OutputWriters
 using Oceananigans.Operators: Δxᶜᶜᶜ, Δyᶜᶜᶜ, Δxᶠᶜᶜ, Δyᶜᶠᶜ
-using Oceananigans.TimeSteppers: TimeSteppers, Clock, tick!
-using Oceananigans.Utils: launch!, prettytime
+using Oceananigans.TimeSteppers: TimeSteppers, Clock, tick!, tick_stage!, next_time
+using Oceananigans.Utils: launch!, prettytime, time_difference_in_seconds
 
 include("utils.jl")
 include("SpectralGrids/SpectralGrids.jl")
