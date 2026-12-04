@@ -63,7 +63,7 @@ using Oceananigans.AbstractOperations: KernelFunctionOperation, @at
 using Oceananigans.Advection: WENO, FluxFormAdvection, materialize_advection, _advective_tracer_flux_x, _advective_tracer_flux_y
 using Oceananigans.Architectures: Architectures, AbstractArchitecture, CPU, architecture, on_architecture
 using Oceananigans.BoundaryConditions: BoundaryConditions, fill_halo_regions!
-using Oceananigans.Fields: Fields, AbstractField, Field, CenterField, ZeroField, interior, set!, compute!
+using Oceananigans.Fields: Fields, AbstractField, Field, CenterField, interior, set!, compute!
 using Oceananigans.Grids: Grids, AbstractGrid, RectilinearGrid, Center, Face, Periodic, Bounded, Flat,
                           topology, halo_size, required_halo_size_x, required_halo_size_y,
                           xnode, ynode, znodes, minimum_xspacing, minimum_yspacing,
