@@ -23,14 +23,16 @@ end
 @inline Base.getindex(c::SpectralBin, i, j, k) = @inbounds c.data[i, j, 1, c.m, c.n]
 
 """
-    BinVelocity{dim}(group_velocity, doppler, κ, cosφ, sinφ, m, n, di, dj)
+    BinVelocity{dim}(group_velocity, doppler, wet, κ, cosφ, sinφ, m, n, di, dj)
 
 The component `dim` of the velocity that advects the spectral cell `(m, n)` in physical space,
-evaluated on cell faces by averaging the two adjacent cell centers.
+evaluated on cell faces by averaging the two adjacent cell centers. The velocity vanishes on faces
+next to land, where the `wet` mask is zero.
 """
-struct BinVelocity{dim, C, D, FT}
+struct BinVelocity{dim, C, D, W, FT}
     group_velocity :: C
     doppler :: D
+    wet :: W
     κ :: FT
     cosφ :: FT
     sinφ :: FT
@@ -39,8 +41,8 @@ struct BinVelocity{dim, C, D, FT}
     di :: Int
     dj :: Int
 
-    BinVelocity{dim}(group_velocity::C, doppler::D, κ::FT, cosφ, sinφ, m, n, di, dj) where {dim, C, D, FT} =
-        new{dim, C, D, FT}(group_velocity, doppler, κ, cosφ, sinφ, m, n, di, dj)
+    BinVelocity{dim}(group_velocity::C, doppler::D, wet::W, κ::FT, cosφ, sinφ, m, n, di, dj) where {dim, C, D, W, FT} =
+        new{dim, C, D, W, FT}(group_velocity, doppler, wet, κ, cosφ, sinφ, m, n, di, dj)
 end
 
 @inline direction_cosine(u::BinVelocity{1}) = u.cosφ
@@ -65,8 +67,17 @@ end
 @inline centered_velocity(u::BinVelocity, i, j) =
     group_velocity_component(u.group_velocity, i, j, u.m, u.n) + doppler_component(u, i, j)
 
-@inline Base.getindex(u::BinVelocity{1}, i, j, k) = (centered_velocity(u, i - u.di, j) + centered_velocity(u, i, j)) / 2
-@inline Base.getindex(u::BinVelocity{2}, i, j, k) = (centered_velocity(u, i, j - u.dj) + centered_velocity(u, i, j)) / 2
+@inline function Base.getindex(u::BinVelocity{1}, i, j, k)
+    velocity = (centered_velocity(u, i - u.di, j) + centered_velocity(u, i, j)) / 2
+    wet_face = is_wet(u.wet, i - u.di, j) & is_wet(u.wet, i, j)
+    return ifelse(wet_face, velocity, zero(velocity))
+end
+
+@inline function Base.getindex(u::BinVelocity{2}, i, j, k)
+    velocity = (centered_velocity(u, i, j - u.dj) + centered_velocity(u, i, j)) / 2
+    wet_face = is_wet(u.wet, i, j - u.dj) & is_wet(u.wet, i, j)
+    return ifelse(wet_face, velocity, zero(velocity))
+end
 
 #####
 ##### Fifth-order WENO reconstruction (Jiang and Shu, 1996) for spectral advection
@@ -223,13 +234,13 @@ end
     return κ, kx / κ, ky / κ
 end
 
-@kernel function _compute_tendency!(G, N, grid, spectral_grid, advection, group_velocity, doppler, refraction,
+@kernel function _compute_tendency!(G, N, grid, spectral_grid, advection, group_velocity, doppler, wet, refraction,
                                     sources, source_state, fields, di, dj)
     i, j, m, n = @index(Global, NTuple)
 
     κ, cosφ, sinφ = bin_direction(spectral_grid, m, n)
-    u = BinVelocity{1}(group_velocity.x, doppler, κ, cosφ, sinφ, m, n, di, dj)
-    v = BinVelocity{2}(group_velocity.y, doppler, κ, cosφ, sinφ, m, n, di, dj)
+    u = BinVelocity{1}(group_velocity.x, doppler, wet, κ, cosφ, sinφ, m, n, di, dj)
+    v = BinVelocity{2}(group_velocity.y, doppler, wet, κ, cosφ, sinφ, m, n, di, dj)
     velocities = (; u, v, w = ZeroField(eltype(grid)))
     c = SpectralBin(N, m, n)
     k = size(grid, 3)
@@ -238,7 +249,8 @@ end
     refraction_term = refraction_tendency(i, j, m, n, spectral_grid, refraction, N)
     source = bin_source_tendency(sources, source_state, fields, i, j, m, n)
 
-    @inbounds G[i, j, 1, m, n] = transport + refraction_term + source
+    tendency = transport + refraction_term + source
+    @inbounds G[i, j, 1, m, n] = ifelse(is_wet(wet, i, j), tendency, zero(tendency))
 end
 
 @inline bin_source_tendency(::Nothing, state, fields, i, j, m, n) = 0

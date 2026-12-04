@@ -32,12 +32,13 @@ end
 ##### SpectralWaveModel
 #####
 
-struct SpectralWaveModel{TS, A, G, SG, C, D, FT, N, HA, SA, CG, B, S, SS, CO, PS} <: AbstractModel{TS, A}
+struct SpectralWaveModel{TS, A, G, SG, C, D, W, FT, N, HA, SA, CG, B, S, SS, CO, PS} <: AbstractModel{TS, A}
     architecture :: A
     grid :: G
     spectral_grid :: SG
     clock :: C
     depth :: D
+    wet_mask :: W
     gravitational_acceleration :: FT
     action :: N
     tendencies :: N
@@ -84,7 +85,8 @@ Keyword arguments
            a function `depth(x, y)`, a `Field`, or a grid with a vertical coordinate, such as an
            `ImmersedBoundaryGrid` with a bottom, whose column depth is used. By default, the depth is that of
            `grid` if it resolves the vertical, that of the grid of `velocities` otherwise, and `InfiniteDepth()`
-           if neither has a vertical coordinate.
+           if neither has a vertical coordinate. Columns of zero depth are land, which has no wave action
+           and through whose coast no action flows. `InfiniteDepth()` cannot be combined with `velocities`.
 - `gravitational_acceleration`: Gravitational acceleration in the dispersion relation.
 - `advection`: The default for both `horizontal_advection` and `spectral_advection`.
 - `horizontal_advection`: An Oceananigans advection scheme for transport in physical space,
@@ -154,7 +156,9 @@ function SpectralWaveModel(grid::AbstractGrid, spectral_grid::AbstractSpectralGr
     propagation_smoothing = materialize_propagation_smoothing(propagation_smoothing, action, g)
     timestepper = TimeStepper(timestepper, action)
 
-    model = SpectralWaveModel(arch, grid, spectral_grid, clock, depth, g, action, tendencies,
+    wet = wet_mask(depth, grid)
+
+    model = SpectralWaveModel(arch, grid, spectral_grid, clock, depth, wet, g, action, tendencies,
                               horizontal_advection, spectral_advection,
                               group_velocity, bathymetry, sources, state, coupling,
                               propagation_smoothing, timestepper)
@@ -199,6 +203,7 @@ or a function `N(x, y, kx, ky)` of the horizontal position and the wavevector.
 """
 function Fields.set!(model::SpectralWaveModel; N)
     set!(model.action, N)
+    mask_land!(model.action, model.wet_mask, model.grid)
     TimeSteppers.reset!(model.timestepper)
     update_coupling!(model)
     return nothing

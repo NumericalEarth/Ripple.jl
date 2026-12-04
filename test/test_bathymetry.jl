@@ -131,4 +131,83 @@
         @test Array(interior(coupled.depth))[:, :, 1] ≈ depth
         @test Array(coupled.coupling.depth) ≈ depth
     end
+
+    @testset "Infinite depth with velocities" begin
+        flat = RectilinearGrid(arch; size=(4, 3), halo=(3, 3), x=(0, 4), y=(0, 3), topology=(Periodic, Periodic, Flat))
+        vertical_grid = RectilinearGrid(arch; size=(4, 3, 4), halo=(3, 3, 3), x=(0, 4), y=(0, 3), z=(-2, 0),
+                                        topology=(Periodic, Periodic, Bounded))
+        spectral_grid = PolarWaveVectorGrid(arch; κ=[0.5, 1.0], φ=[0, π / 2, π, 3π / 2])
+        u = CenterField(vertical_grid)
+        v = CenterField(vertical_grid)
+
+        # The dispersion relation and the Q-transform must use the same depth
+        @test_throws ArgumentError SpectralWaveModel(flat, spectral_grid; depth=InfiniteDepth(), velocities=(; u, v))
+        @test_throws ArgumentError SpectralWaveModel(flat, spectral_grid; depth=InfiniteDepth(),
+                                                     velocities=PseudomomentumVelocities(q_grid=vertical_grid))
+    end
+
+    @testset "Land" begin
+        L = 10kilometers
+        Nx = Ny = 24
+        vertical_grid = RectilinearGrid(arch; size=(Nx, Ny, 4), halo=(3, 3, 3), x=(0, L), y=(0, L), z=(-40, 0),
+                                        topology=(Periodic, Periodic, Bounded))
+        flat = RectilinearGrid(arch; size=(Nx, Ny), halo=(3, 3), x=(0, L), y=(0, L), topology=(Periodic, Periodic, Flat))
+        spectral_grid = polar_grid(Nκ=6, Nφ=12, κ=range(0.03, 0.12, length=6))
+
+        # An island of radius 1.5 km, surrounded by a sloping shelf; the bottom rises above the surface on the island
+        island(x, y) = -40 + 50 * exp(-((x - L / 2)^2 + (y - L / 2)^2) / (2 * (1.5kilometers)^2))
+        immersed_grid = ImmersedBoundaryGrid(vertical_grid, GridFittedBottom(island))
+        u = CenterField(immersed_grid)
+        v = CenterField(immersed_grid)
+        set!(u, 0.2)
+
+        model = SpectralWaveModel(flat, spectral_grid; velocities=(; u, v), timestepper=:RK3)
+        depth = Array(interior(model.depth))[:, :, 1]
+        land = depth .== 0
+        @test any(land)
+        @test all(depth[.!land] .> 0)
+        @test all(isfinite, Array(Ripple.horizontal_interior(model.coupling.Ux, flat)))
+
+        set!(model, N=(x, y, kx, ky) -> 1 + exp(-(hypot(kx, ky) - 0.06)^2 / (2 * 0.02^2)))
+        @test all(host(model.action)[land, :, :] .== 0)
+
+        # Transport and refraction conserve action exactly: no action flows through the coast
+        compute_tendencies!(model)
+        G = host(model.tendencies)
+        measures = Array(spectral_cell_measures(Oceananigans.Architectures.on_architecture(CPU(), spectral_grid)))
+        weighted_tendency = [G[i, j, m, n] * measures[m, n] for i in 1:Nx, j in 1:Ny, m in 1:6, n in 1:12]
+        @test abs(sum(weighted_tendency)) < 1e-12 * sum(abs, weighted_tendency)
+        @test all(G[land, :, :] .== 0)
+
+        # Over time, action changes only where clipping removes undershoots next to the steep coast
+        initial_action = total_action(model.action)
+        for _ in 1:50
+            time_step!(model, 5)
+        end
+
+        N = host(model.action)
+        @test all(isfinite, N)
+        @test all(N[land, :, :] .== 0)
+        @test total_action(model.action) ≈ initial_action rtol=1e-4
+
+        # Swell running up a beach that ends in a dry shore
+        beach(x) = max(0, 20 * (1 - x / 8kilometers))
+        beach_grid = RectilinearGrid(arch; size=40, halo=3, x=(0, 10kilometers), topology=(Bounded, Flat, Flat))
+        beach_spectral_grid = PolarWaveVectorGrid(arch; κ=range(0.03, 0.3, length=24), φ=[0], φ_faces=[-π/36, π/36])
+        beach_model = SpectralWaveModel(beach_grid, beach_spectral_grid; depth=beach, timestepper=:RK3)
+        dry = Array(interior(beach_model.depth))[:, 1, 1] .== 0
+        @test any(dry)
+
+        # The swell starts away from the open boundary, so that no action enters the domain
+        set!(beach_model, N=(x, y, kx, ky) -> exp(-(x - 3kilometers)^2 / (2 * (500meters)^2) - (hypot(kx, ky) - 0.05)^2 / (2 * 0.01^2)))
+        initial_action = total_action(beach_model.action)
+        for _ in 1:600
+            time_step!(beach_model, 2)
+        end
+
+        N = host(beach_model.action)
+        @test all(isfinite, N)
+        @test all(N[dry, :, :, :] .== 0)
+        @test total_action(beach_model.action) ≈ initial_action rtol=1e-3
+    end
 end

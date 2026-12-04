@@ -90,8 +90,8 @@ ray theory is
 where ``\boldsymbol{U}`` is the vertically projected Lagrangian-mean velocity.
 This is the Doppler-shifted action transport used in the consistent
 wave-current model of [VannesteYoung2026](@citet). Ripple's `InfiniteDepth()`
-selects the deep-water dispersion relation; the Q-transform then uses the depth of the
-grid of the velocities.
+selects the deep-water dispersion relation, and cannot be combined with `velocities`,
+whose Q-transform requires a finite depth.
 
 In finite depth, the intrinsic group velocity magnitude is
 
@@ -255,6 +255,10 @@ The same depth determines the dispersion relation, the group velocity, the refra
 and the Q-transform of the `velocities`. By default it is the depth of the model `grid`,
 or of the grid of the `velocities` when the model grid is `Flat` in the vertical;
 `depth` may also be an `ImmersedBoundaryGrid` whose bottom defines the bathymetry.
+Columns of zero depth, such as the dry columns of an immersed bottom that rises above the surface,
+are land: they hold no wave action, and the velocity on faces between land and water is zero, so that
+no action flows through the coast. Because the Q-transform needs a finite depth, `InfiniteDepth()`
+cannot be combined with `velocities`.
 
 ## Source Terms
 
@@ -314,6 +318,7 @@ sources are evaluated at the beginning of the step.
 
 - Refraction by currents and by variable depth requires a `PolarWaveVectorGrid`.
 - The depth is constant in time; there is no refraction by a varying free surface.
+- Next to a steep coast, refraction by the large depth gradient may require small time steps.
 - The velocities of `PrescribedVelocities` are interpolated to cell centers before the Q-transform,
   and the Doppler velocity is interpolated back to cell faces for transport.
 

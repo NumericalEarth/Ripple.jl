@@ -61,10 +61,12 @@ function materialize_depth(depth::Number, grid)
     return convert(eltype(grid), depth)
 end
 
+# Columns of zero depth are land
 function materialize_depth(depth, grid)
     depth_field = Field(depth_location, grid)
     set!(depth_field, depth)
-    minimum(depth_field) > 0 || throw(ArgumentError("depth must be positive"))
+    minimum(depth_field) >= 0 || throw(ArgumentError("depth must be nonnegative"))
+    maximum(depth_field) > 0 || throw(ArgumentError("depth must be positive somewhere"))
     return depth_field
 end
 
@@ -111,7 +113,7 @@ maximum_depth(depth::AbstractField) = maximum(depth)
 
 @kernel function _compute_column_depth!(depth, grid)
     i, j = @index(Global, NTuple)
-    @inbounds depth[i, j] = column_depthᶜᶜᵃ(i, j, 1, grid)
+    @inbounds depth[i, j] = max(column_depthᶜᶜᵃ(i, j, 1, grid), zero(eltype(depth)))
 end
 
 # The depth of the water column on `grid`: a number if uniform, and an (Nx, Ny) array otherwise.
@@ -124,8 +126,16 @@ function column_depth(grid)
     return minimum_depth == maximum_depth ? minimum_depth : depth
 end
 
-q_projection_depth(::InfiniteDepth, q_grid) = column_depth(q_grid)
-q_projection_depth(depth, q_grid) = depth_values(depth)
+# The Q-transform of land columns, whose depth is zero, uses the smallest depth of the water columns.
+# Land has no waves, so this only keeps the Doppler velocity finite next to the coast.
+q_projection_depth(depth::Number) = depth
+
+function q_projection_depth(depth::AbstractField)
+    values = depth_values(depth)
+    minimum(values) > 0 && return values
+    shallowest = minimum(d -> ifelse(d > 0, d, oftype(d, Inf)), values)
+    return max.(values, shallowest)
+end
 
 #####
 ##### Vertical grids for the Q-transform

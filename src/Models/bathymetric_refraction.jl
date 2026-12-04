@@ -80,7 +80,9 @@ Return ``∂σ/∂d = g κ² \\mathrm{sech}²(κ d) / 2σ`` for the dispersion r
 @inline function depth_derivative_of_frequency(κ, depth, g)
     μ = κ * depth
     σ = sqrt(g * κ * tanh(μ))
-    return g * κ^2 / (2 * σ * cosh(μ)^2)
+    ∂σ∂d = g * κ^2 / (2 * σ * cosh(μ)^2)
+    # Land, where the depth is zero, has no waves
+    return ifelse(depth > 0, ∂σ∂d, zero(∂σ∂d))
 end
 
 # κ κ̇ due to bathymetry at the wavenumber face κᶠ, in the direction (cosφ, sinφ)

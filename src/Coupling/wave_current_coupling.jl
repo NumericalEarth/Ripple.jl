@@ -31,13 +31,18 @@ function WaveCurrentCoupling(velocities, grid, spectral_grid, depth)
     spectral_grid isa PolarWaveVectorGrid ||
         throw(ArgumentError("coupling waves to currents requires a PolarWaveVectorGrid"))
 
+    depth isa InfiniteDepth &&
+        throw(ArgumentError("coupling waves to currents requires a finite depth for the Q-transform, " *
+                            "and the same depth must determine the dispersion relation. Omit `depth` " *
+                            "to use the depth of the grid of the velocities, or give a finite `depth`."))
+
     arch = architecture(grid)
     FT = eltype(grid)
     qtransform = QTransform(QKernel(FT), q_grid(velocities, grid, spectral_grid, depth))
     size(qtransform.grid)[1:2] == size(grid)[1:2] ||
         throw(ArgumentError("the velocity grid must match the model grid in the horizontal"))
 
-    q_depth = q_projection_depth(depth, qtransform.grid)
+    q_depth = q_projection_depth(depth)
     Nx, Ny, _ = size(grid)
     Nκ, Nφ = coordinate_size(spectral_grid)
     doppler_velocities = ntuple(_ -> horizontal_array(grid, FT, Nκ), 4)

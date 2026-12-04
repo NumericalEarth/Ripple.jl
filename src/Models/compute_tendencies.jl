@@ -18,6 +18,7 @@ function compute_tendencies!(model::SpectralWaveModel)
             model.tendencies.data, N.data, grid, model.spectral_grid, model.horizontal_advection,
             model.group_velocity,
             doppler_velocities(model.coupling),
+            model.wet_mask,
             spectral_refraction(model.coupling, model.bathymetry, model.spectral_advection),
             model.sources, model.source_state, fields, min(Hx, 1), min(Hy, 1))
 
