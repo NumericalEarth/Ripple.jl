@@ -170,17 +170,6 @@ end
     return σ * Δκ² / (2 * g * Δf)
 end
 
-# The variance spectrum E(f, φ) in cell (m, n), extended by zero below the grid
-# and by an f⁻⁵ tail above it
-@inline function extended_energy(N, i, j, grid, m, n, g)
-    Nf, _ = coordinate_size(grid)
-    FT = eltype(N)
-    m̃ = clamp(m, 1, Nf)
-    E = @inbounds energy_per_action(grid, m̃, g) * max(N[i, j, 1, m̃, n], zero(FT))
-    tail = frequency_ratio(grid)^(-dia_tail_exponent * max(m - Nf, 0))
-    return ifelse(m < 1, zero(FT), E * tail)
-end
-
 """
     linear_spectral_stencil(grid, f, φ)
 
@@ -209,15 +198,6 @@ end
 
 @inline next_direction(n, Nφ) = ifelse(n == Nφ, 1, n + 1)
 
-@inline function interpolate_energy(N, i, j, grid, (m, n), (wᶠ, wᵠ), g)
-    _, Nφ = coordinate_size(grid)
-    n⁺ = next_direction(n, Nφ)
-    return (1 - wᶠ) * (1 - wᵠ) * extended_energy(N, i, j, grid, m, n, g) +
-                 wᶠ * (1 - wᵠ) * extended_energy(N, i, j, grid, m + 1, n, g) +
-           (1 - wᶠ) * wᵠ * extended_energy(N, i, j, grid, m, n⁺, g) +
-                 wᶠ * wᵠ * extended_energy(N, i, j, grid, m + 1, n⁺, g)
-end
-
 #####
 ##### Tables of the quadruplet stencils, which depend only on the spectral grid
 #####
@@ -226,14 +206,71 @@ end
 # and mirror = -1 for k = 2: `side` 1 is the wave with frequency (1 + λ) f and direction φ + mirror Δφ₊, and `side` 2
 # is the wave with frequency (1 - λ) f and direction φ - mirror Δφ₋. The tables are computed on the architecture
 # of `grid`, with the same arithmetic as the interaction kernel.
+#
+# The `stencils` also hold the factors of the interaction kernel that depend only on the frequency,
+# computed with the same arithmetic as in the kernel: the energy per action of each cell of the grid,
+# the f⁻⁵ tail factor of each cell of the extended grid, and the coefficient C g⁻⁴ f¹¹ and the conversion
+# from variance transfer to cell-integrated action of each central cell.
 function quadruplet_stencils(quadruplet, grid, spectral_grid, FT, Nm)
     arch = architecture(grid)
-    _, Nφ = coordinate_size(spectral_grid)
+    Nf, Nφ = coordinate_size(spectral_grid)
     cells = zeros(arch, Int32, Nm, Nφ, 2, 2, 2)
     weights = zeros(arch, FT, Nm, Nφ, 2, 2, 2)
-    stencils = (; cells, weights)
-    launch!(arch, grid, (Nm, Nφ), _compute_quadruplet_stencils!, stencils, spectral_grid, quadruplet)
-    return stencils
+    launch!(arch, grid, (Nm, Nφ), _compute_quadruplet_stencils!, (; cells, weights), spectral_grid, quadruplet)
+
+    # The highest cell of the extended grid from which outer waves are interpolated
+    Mmax = max(Nm, maximum(on_architecture(CPU(), cells)[:, :, :, :, 1]) + 1)
+    energies = zeros(arch, FT, Nf)
+    tail = zeros(arch, FT, Mmax)
+    rates = zeros(arch, FT, Nm)
+    action_per_transfer = zeros(arch, FT, Nm)
+    factors = (; energies, tail, rates, action_per_transfer)
+    launch!(arch, grid, (Mmax,), _compute_quadruplet_factors!, factors, spectral_grid, quadruplet)
+
+    return (; cells, weights, factors...)
+end
+
+@kernel function _compute_quadruplet_factors!(factors, grid, quadruplet)
+    m = @index(Global, Linear)
+
+    g = quadruplet.gravitational_acceleration
+    FT = eltype(factors.tail)
+    Nf, _ = coordinate_size(grid)
+    Nm = length(factors.rates)
+    @inbounds factors.tail[m] = frequency_ratio(grid)^(-dia_tail_exponent * max(m - Nf, 0))
+
+    if m <= Nf
+        @inbounds factors.energies[m] = energy_per_action(grid, m, g)
+    end
+
+    if m <= Nm
+        f = extended_frequency(grid, m)
+        σ = 2 * convert(FT, π) * f
+        coefficient = quadruplet.coefficient / g^4
+        @inbounds factors.rates[m] = coefficient * f^11
+        @inbounds factors.action_per_transfer[m] =
+            extended_frequency_width(grid, m) * (2 * convert(FT, π) / size(grid.φ, 1)) * g / σ
+    end
+end
+
+# The variance spectrum E(f, φ) in cell (m, n), extended by zero below the grid and by an f⁻⁵ tail above it
+@inline function extended_energy(N, i, j, tables, m, n)
+    Nf = length(tables.energies)
+    Mmax = length(tables.tail)
+    FT = eltype(N)
+    m̃ = clamp(m, 1, Nf)
+    E = @inbounds tables.energies[m̃] * max(N[i, j, 1, m̃, n], zero(FT))
+    @inbounds tail = tables.tail[clamp(m, 1, Mmax)]
+    return ifelse(m < 1, zero(FT), E * tail)
+end
+
+# The variance spectrum interpolated linearly in frequency and direction
+@inline function interpolate_energy(N, i, j, tables, (m, n), (wᶠ, wᵠ), Nφ)
+    n⁺ = next_direction(n, Nφ)
+    return (1 - wᶠ) * (1 - wᵠ) * extended_energy(N, i, j, tables, m, n) +
+                 wᶠ * (1 - wᵠ) * extended_energy(N, i, j, tables, m + 1, n) +
+           (1 - wᶠ) * wᵠ * extended_energy(N, i, j, tables, m, n⁺) +
+                 wᶠ * wᵠ * extended_energy(N, i, j, tables, m + 1, n⁺)
 end
 
 @kernel function _compute_quadruplet_stencils!(stencils, grid, quadruplet)
@@ -318,21 +355,19 @@ end
 @kernel function _compute_quadruplet_interactions!(interactions, N, grid, quadruplet, stencils)
     i, j, m, n = @index(Global, NTuple)
 
-    g = quadruplet.gravitational_acceleration
     λ = quadruplet.frequency_offset
     FT = eltype(N)
+    _, Nφ = coordinate_size(grid)
 
-    f = extended_frequency(grid, m)
-    σ = 2 * convert(FT, π) * f
-    E = extended_energy(N, i, j, grid, m, n, g)
+    E = extended_energy(N, i, j, stencils, m, n)
 
     plus_weight = 1 / (1 + λ)^4
     minus_weight = 1 / (1 - λ)^4
     cross_weight = 2 * plus_weight * minus_weight
-    coefficient = quadruplet.coefficient / g^4
 
-    # Converts the transfer of variance density δS into cell-integrated action
-    action_per_transfer = extended_frequency_width(grid, m) * (2 * convert(FT, π) / size(grid.φ, 1)) * g / σ
+    # C g⁻⁴ f¹¹, and the conversion of the transfer of variance density δS into cell-integrated action
+    @inbounds rate = stencils.rates[m]
+    @inbounds action_per_transfer = stencils.action_per_transfer[m]
 
     for k in 1:2
         δA = zero(FT)
@@ -341,11 +376,11 @@ end
             cells⁺, weights⁺ = stencil(stencils, m, n, k, 1)
             cells⁻, weights⁻ = stencil(stencils, m, n, k, 2)
 
-            E⁺ = interpolate_energy(N, i, j, grid, cells⁺, weights⁺, g)
-            E⁻ = interpolate_energy(N, i, j, grid, cells⁻, weights⁻, g)
+            E⁺ = interpolate_energy(N, i, j, stencils, cells⁺, weights⁺, Nφ)
+            E⁻ = interpolate_energy(N, i, j, stencils, cells⁻, weights⁻, Nφ)
 
             interaction = E * (E * (E⁺ * plus_weight + E⁻ * minus_weight) - E⁺ * E⁻ * cross_weight)
-            δA = coefficient * f^11 * interaction * action_per_transfer
+            δA = rate * interaction * action_per_transfer
         end
 
         @inbounds interactions[i, j, m, n, k] = δA
