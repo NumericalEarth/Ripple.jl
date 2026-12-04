@@ -120,7 +120,7 @@ nothing #hide
 
 # ![](translating_hurricane.png)
 #
-# The highest waves, about 11 m, are found about 60 km to the right of the track. The parametric model of
+# The highest waves, nearly 12 m, are found about 60 km to the right of the track. The parametric model of
 # Young (1988) predicts a maximum significant wave height of about 12 m for a hurricane with
 # 40 m s⁻¹ winds at a radius of 60 km that moves at 5 m s⁻¹.
 #
