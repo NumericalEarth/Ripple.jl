@@ -31,29 +31,43 @@ function WaveCurrentCoupling(velocities, grid, spectral_grid, depth)
     spectral_grid isa PolarWaveVectorGrid ||
         throw(ArgumentError("coupling waves to currents requires a PolarWaveVectorGrid"))
 
+    depth isa InfiniteDepth &&
+        throw(ArgumentError("coupling waves to currents requires a finite depth for the Q-transform, " *
+                            "and the same depth must determine the dispersion relation. Omit `depth` " *
+                            "to use the depth of the grid of the velocities, or give a finite `depth`."))
+
     arch = architecture(grid)
     FT = eltype(grid)
     qtransform = QTransform(QKernel(FT), q_grid(velocities, grid, spectral_grid, depth))
     size(qtransform.grid)[1:2] == size(grid)[1:2] ||
         throw(ArgumentError("the velocity grid must match the model grid in the horizontal"))
 
-    q_depth = q_projection_depth(depth, qtransform.grid)
+    q_depth = q_projection_depth(depth)
     Nx, Ny, _ = size(grid)
     Nκ, Nφ = coordinate_size(spectral_grid)
     doppler_velocities = ntuple(_ -> horizontal_array(grid, FT, Nκ), 4)
     gradients = ntuple(_ -> zeros(arch, FT, Nx, Ny, Nκ), 4)
 
+    directions = spectral_directions(spectral_grid, arch, FT)
+    tables = coupling_tables(velocities, qtransform, spectral_grid, q_depth, FT)
+
+    return WaveCurrentCoupling(velocities, qtransform, q_depth, doppler_velocities..., gradients..., directions, tables)
+end
+
+"""
+    spectral_directions(spectral_grid, arch, FT)
+
+Return a `NamedTuple` with the cosines and sines of the direction centers (`cosφᶜ`, `sinφᶜ`) and faces
+(`cosφᶠ`, `sinφᶠ`) of the polar `spectral_grid`, and whether the directions span the circle (`periodic_φ`).
+"""
+function spectral_directions(spectral_grid, arch, FT)
     φᶜ = Array(spectral_grid.φ)
     φᶠ = Array(spectral_grid.φ_faces)
     table(values) = on_architecture(arch, convert(Array{FT}, values))
     # Directions that do not span the circle are bounded by faces through which there is no flux
     periodic_φ = φᶠ[end] - φᶠ[1] ≈ 2π
-    directions = (cosφᶜ = table(cos.(φᶜ)), sinφᶜ = table(sin.(φᶜ)),
-                  cosφᶠ = table(cos.(φᶠ)), sinφᶠ = table(sin.(φᶠ)), periodic_φ = periodic_φ)
-
-    tables = coupling_tables(velocities, qtransform, spectral_grid, q_depth, FT)
-
-    return WaveCurrentCoupling(velocities, qtransform, q_depth, doppler_velocities..., gradients..., directions, tables)
+    return (cosφᶜ = table(cos.(φᶜ)), sinφᶜ = table(sin.(φᶜ)),
+            cosφᶠ = table(cos.(φᶠ)), sinφᶠ = table(sin.(φᶠ)), periodic_φ = periodic_φ)
 end
 
 coupling_tables(::PrescribedVelocities, qtransform, spectral_grid, depth, FT) = nothing

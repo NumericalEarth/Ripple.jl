@@ -374,6 +374,11 @@
         v = CenterField(grid)
         set!(u, 2)
         model = SpectralWaveModel(grid, spectral_grid; velocities=(; u, v))
+
+        # ...in water as deep as the grid
+        finite_depth = SpectralWaveModel(column_grid(), spectral_grid; advection=nothing, depth=10)
+        cx = Array(finite_depth.group_velocity.x)
+        cy = Array(finite_depth.group_velocity.y)
         @test cfl(model, Δt) ≈ Δt * maximum(abs.(cx .+ 2) .+ abs.(cy)) / (L / 32) rtol=1e-6
 
         # ...and refraction

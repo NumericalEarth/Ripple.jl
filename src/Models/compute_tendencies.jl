@@ -18,7 +18,8 @@ function compute_tendencies!(model::SpectralWaveModel)
             model.tendencies.data, N.data, grid, model.spectral_grid, model.horizontal_advection,
             model.group_velocity,
             doppler_velocities(model.coupling),
-            refraction_velocities(model.coupling, model.spectral_advection),
+            model.wet_mask,
+            spectral_refraction(model.coupling, model.bathymetry, model.spectral_advection),
             model.sources, model.source_state, fields, model.boundary_action, min(Hx, 1), min(Hy, 1))
 
     return nothing
@@ -31,8 +32,17 @@ update_evolving_coupling!(::PseudomomentumCoupling, model) = update_coupling!(mo
 doppler_velocities(::Nothing) = nothing
 doppler_velocities(coupling) = (; coupling.Ux, coupling.Uy, coupling.∂κUx, coupling.∂κUy)
 
-refraction_velocities(::Nothing, spectral_advection) = nothing
-refraction_velocities(::Nothing, ::Nothing) = nothing
-refraction_velocities(coupling, ::Nothing) = nothing
-refraction_velocities(coupling, spectral_advection) =
-    merge((; coupling.∂xUx, coupling.∂yUx, coupling.∂xUy, coupling.∂yUy), coupling.directions)
+# Refraction by currents and bathymetry, or `nothing` without spectral advection
+spectral_refraction(coupling, bathymetry, ::Nothing) = nothing
+spectral_refraction(::Nothing, ::Nothing, ::Nothing) = nothing
+spectral_refraction(::Nothing, ::Nothing, spectral_advection) = nothing
+
+spectral_refraction(coupling, bathymetry, spectral_advection) =
+    (currents = current_gradients(coupling), bathymetry,
+     directions = refraction_directions(coupling, bathymetry))
+
+current_gradients(::Nothing) = nothing
+current_gradients(coupling) = (; coupling.∂xUx, coupling.∂yUx, coupling.∂xUy, coupling.∂yUy)
+
+refraction_directions(::Nothing, bathymetry) = bathymetry.directions
+refraction_directions(coupling, bathymetry) = coupling.directions

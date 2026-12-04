@@ -23,7 +23,7 @@ function cfl(model::SpectralWaveModel, Δt=model.clock.last_Δt)
     Hx, Hy, _ = halo_size(grid)
 
     launch!(architecture(grid), grid, size(rates), _compute_courant_rates!, rates, model.spectral_grid,
-            model.group_velocity, doppler_velocities(model.coupling), spectral_courant_terms(model),
+            model.group_velocity, doppler_velocities(model.coupling), model.wet_mask, spectral_courant_terms(model),
             Δx⁻¹, Δy⁻¹, min(Hx, 1), min(Hy, 1))
 
     return Δt * maximum(rates)
@@ -31,7 +31,12 @@ end
 
 # Every process that moves wave action through spectral space contributes |κ̇| / Δκ + |φ̇| / Δφ.
 # To include a new process, add it to this tuple and extend `refraction_courant_rate` for its type.
-spectral_courant_terms(model) = (refraction_velocities(model.coupling, model.spectral_advection),)
+spectral_courant_terms(model) = (current_refraction_term(model.coupling, model.spectral_advection), model.bathymetry)
+
+current_refraction_term(coupling, ::Nothing) = nothing
+current_refraction_term(::Nothing, spectral_advection) = nothing
+current_refraction_term(::Nothing, ::Nothing) = nothing
+current_refraction_term(coupling, spectral_advection) = merge(current_gradients(coupling), coupling.directions)
 
 @inline refraction_courant_rate(i, j, m, n, spectral_grid, ::Nothing) = 0
 
@@ -55,14 +60,29 @@ spectral_courant_terms(model) = (refraction_velocities(model.coupling, model.spe
     return abs(κ̇) / Δκ + abs(φ̇) / Δφ
 end
 
-@kernel function _compute_courant_rates!(rates, spectral_grid, group_velocity, doppler, spectral_terms, Δx⁻¹, Δy⁻¹, di, dj)
+# Refraction by bathymetry: κ̇ = -∂σ/∂d (cosφ ∂x d + sinφ ∂y d) and φ̇ = (∂σ/∂d / κ) (sinφ ∂x d - cosφ ∂y d)
+@inline function refraction_courant_rate(i, j, m, n, spectral_grid, b::BathymetricRefraction)
+    @inbounds begin
+        κ = spectral_grid.κ[m]
+        cosφ = b.directions.cosφᶜ[n]
+        sinφ = b.directions.sinφᶜ[n]
+        Δκ = spectral_grid.κ_faces[m + 1] - spectral_grid.κ_faces[m]
+        Δφ = spectral_grid.φ_faces[n + 1] - spectral_grid.φ_faces[n]
+    end
+    κ̇ = bathymetric_κκ̇(b, i, j, κ, cosφ, sinφ) / κ
+    φ̇ = bathymetric_φ̇(b, i, j, κ, cosφ, sinφ)
+    return abs(κ̇) / Δκ + abs(φ̇) / Δφ
+end
+
+@kernel function _compute_courant_rates!(rates, spectral_grid, group_velocity, doppler, wet, spectral_terms, Δx⁻¹, Δy⁻¹, di, dj)
     i, j, m, n = @index(Global, NTuple)
 
     κ, cosφ, sinφ = bin_direction(spectral_grid, m, n)
-    u = BinVelocity{1}(group_velocity.x, doppler, κ, cosφ, sinφ, m, n, di, dj)
-    v = BinVelocity{2}(group_velocity.y, doppler, κ, cosφ, sinφ, m, n, di, dj)
+    u = BinVelocity{1}(group_velocity.x, doppler, wet, κ, cosφ, sinφ, m, n, di, dj)
+    v = BinVelocity{2}(group_velocity.y, doppler, wet, κ, cosφ, sinφ, m, n, di, dj)
     physical = abs(centered_velocity(u, i, j)) * Δx⁻¹ + abs(centered_velocity(v, i, j)) * Δy⁻¹
     spectral = total_refraction_courant_rate(i, j, m, n, spectral_grid, spectral_terms)
 
-    @inbounds rates[i, j, m, n] = physical + spectral
+    rate = physical + spectral
+    @inbounds rates[i, j, m, n] = ifelse(is_wet(wet, i, j), rate, zero(rate))
 end

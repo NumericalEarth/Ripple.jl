@@ -1,4 +1,6 @@
 include("group_velocity.jl")
+include("bathymetric_refraction.jl")
+include("land_mask.jl")
 include("propagation_smoothing.jl")
 include("time_steppers.jl")
 include("spectral_wave_model.jl")

@@ -3,6 +3,7 @@
 #####
 #####     ∂t N = - ∇ₓ ⋅ (c N) - (1/κ) ∂κ (κ κ̇ N) - ∂φ (φ̇ N)
 #####
+##### where κ̇ and φ̇ include refraction by currents and by bathymetry (see bathymetric_refraction.jl).
 ##### Physical transport uses Oceananigans' advection schemes: each spectral bin is a tracer that is
 ##### advected by the velocity c = (cᵍ + k ⋅ ∂κU) k̂ + U, where cᵍ is the intrinsic group speed and U is
 ##### the Doppler velocity. Spectral transport, or refraction, uses fifth-order WENO reconstruction.
@@ -22,14 +23,16 @@ end
 @inline Base.getindex(c::SpectralBin, i, j, k) = @inbounds c.data[i, j, 1, c.m, c.n]
 
 """
-    BinVelocity{dim}(group_velocity, doppler, κ, cosφ, sinφ, m, n, di, dj)
+    BinVelocity{dim}(group_velocity, doppler, wet, κ, cosφ, sinφ, m, n, di, dj)
 
 The component `dim` of the velocity that advects the spectral cell `(m, n)` in physical space,
-evaluated on cell faces by averaging the two adjacent cell centers.
+evaluated on cell faces by averaging the two adjacent cell centers. The velocity vanishes on faces
+next to land, where the `wet` mask is zero.
 """
-struct BinVelocity{dim, C, D, FT}
+struct BinVelocity{dim, C, D, W, FT}
     group_velocity :: C
     doppler :: D
+    wet :: W
     κ :: FT
     cosφ :: FT
     sinφ :: FT
@@ -38,8 +41,8 @@ struct BinVelocity{dim, C, D, FT}
     di :: Int
     dj :: Int
 
-    BinVelocity{dim}(group_velocity::C, doppler::D, κ::FT, cosφ, sinφ, m, n, di, dj) where {dim, C, D, FT} =
-        new{dim, C, D, FT}(group_velocity, doppler, κ, cosφ, sinφ, m, n, di, dj)
+    BinVelocity{dim}(group_velocity::C, doppler::D, wet::W, κ::FT, cosφ, sinφ, m, n, di, dj) where {dim, C, D, W, FT} =
+        new{dim, C, D, W, FT}(group_velocity, doppler, wet, κ, cosφ, sinφ, m, n, di, dj)
 end
 
 @inline direction_cosine(u::BinVelocity{1}) = u.cosφ
@@ -64,8 +67,17 @@ end
 @inline centered_velocity(u::BinVelocity, i, j) =
     group_velocity_component(u.group_velocity, i, j, u.m, u.n) + doppler_component(u, i, j)
 
-@inline Base.getindex(u::BinVelocity{1}, i, j, k) = (centered_velocity(u, i - u.di, j) + centered_velocity(u, i, j)) / 2
-@inline Base.getindex(u::BinVelocity{2}, i, j, k) = (centered_velocity(u, i, j - u.dj) + centered_velocity(u, i, j)) / 2
+@inline function Base.getindex(u::BinVelocity{1}, i, j, k)
+    velocity = (centered_velocity(u, i - u.di, j) + centered_velocity(u, i, j)) / 2
+    wet_face = is_wet(u.wet, i - u.di, j) & is_wet(u.wet, i, j)
+    return ifelse(wet_face, velocity, zero(velocity))
+end
+
+@inline function Base.getindex(u::BinVelocity{2}, i, j, k)
+    velocity = (centered_velocity(u, i, j - u.dj) + centered_velocity(u, i, j)) / 2
+    wet_face = is_wet(u.wet, i, j - u.dj) & is_wet(u.wet, i, j)
+    return ifelse(wet_face, velocity, zero(velocity))
+end
 
 #####
 ##### Fifth-order WENO reconstruction (Jiang and Shu, 1996) for spectral advection
@@ -147,46 +159,65 @@ end
 @inline along_wave_strain(D, i, j, m, cosφ, sinφ) =
     @inbounds cosφ^2 * D.∂xUx[i, j, m] + cosφ * sinφ * (D.∂xUy[i, j, m] + D.∂yUx[i, j, m]) + sinφ^2 * D.∂yUy[i, j, m]
 
-# κ κ̇ = -κ² k̂ ⋅ ∇U ⋅ k̂ at the wavenumber face between the cells m and m+1
-@inline function κ_face_flux_velocity(D, spectral_grid, i, j, m, cosφ, sinφ)
+# κ κ̇ = -κ² k̂ ⋅ ∇U ⋅ k̂ due to currents at the wavenumber face between the cells m and m+1
+@inline current_κκ̇(::Nothing, spectral_grid, i, j, m, κᶠ, cosφ, sinφ) = zero(κᶠ)
+
+@inline function current_κκ̇(D, spectral_grid, i, j, m, κᶠ, cosφ, sinφ)
     Nκ = length(spectral_grid.κ)
     m⁻ = clamped_index(m, Nκ)
     m⁺ = clamped_index(m + 1, Nκ)
     strain = (along_wave_strain(D, i, j, m⁻, cosφ, sinφ) + along_wave_strain(D, i, j, m⁺, cosφ, sinφ)) / 2
-    @inbounds κᶠ = spectral_grid.κ_faces[m + 1]
-    interior_face = (m >= 1) & (m < Nκ)
-    return ifelse(interior_face, -κᶠ^2 * strain, zero(strain))
+    return -κᶠ^2 * strain
 end
 
-# φ̇ = cosφ sinφ (∂x Ux - ∂y Uy) + sin²φ ∂x Uy - cos²φ ∂y Ux at the direction face between the cells n and n+1
-@inline function φ_face_velocity(D, i, j, m, n)
-    Nφ = length(D.cosφᶜ)
-    @inbounds cosφ = D.cosφᶠ[n + 1]
-    @inbounds sinφ = D.sinφᶠ[n + 1]
-    φ̇ = @inbounds cosφ * sinφ * (D.∂xUx[i, j, m] - D.∂yUy[i, j, m]) + sinφ^2 * D.∂xUy[i, j, m] - cosφ^2 * D.∂yUx[i, j, m]
-    interior_face = D.periodic_φ | ((n >= 1) & (n < Nφ))
+# κ κ̇ at the wavenumber face between the cells m and m+1, due to currents and bathymetry
+@inline function κ_face_flux_velocity(R, spectral_grid, i, j, m, cosφ, sinφ)
+    Nκ = length(spectral_grid.κ)
+    @inbounds κᶠ = spectral_grid.κ_faces[m + 1]
+    κκ̇ = current_κκ̇(R.currents, spectral_grid, i, j, m, κᶠ, cosφ, sinφ) +
+         bathymetric_κκ̇(R.bathymetry, i, j, κᶠ, cosφ, sinφ)
+    interior_face = (m >= 1) & (m < Nκ)
+    return ifelse(interior_face, κκ̇, zero(κκ̇))
+end
+
+# φ̇ = cosφ sinφ (∂x Ux - ∂y Uy) + sin²φ ∂x Uy - cos²φ ∂y Ux due to currents
+@inline current_φ̇(::Nothing, i, j, m, cosφ, sinφ) = 0
+
+@inline current_φ̇(D, i, j, m, cosφ, sinφ) =
+    @inbounds cosφ * sinφ * (D.∂xUx[i, j, m] - D.∂yUy[i, j, m]) + sinφ^2 * D.∂xUy[i, j, m] - cosφ^2 * D.∂yUx[i, j, m]
+
+# φ̇ at the direction face between the cells n and n+1, due to currents and bathymetry
+@inline function φ_face_velocity(R, spectral_grid, i, j, m, n)
+    directions = R.directions
+    Nφ = length(directions.cosφᶜ)
+    @inbounds cosφ = directions.cosφᶠ[n + 1]
+    @inbounds sinφ = directions.sinφᶠ[n + 1]
+    @inbounds κ = spectral_grid.κ[m]
+    φ̇ = current_φ̇(R.currents, i, j, m, cosφ, sinφ) + bathymetric_φ̇(R.bathymetry, i, j, κ, cosφ, sinφ)
+    interior_face = directions.periodic_φ | ((n >= 1) & (n < Nφ))
     return ifelse(interior_face, φ̇, zero(φ̇))
 end
 
 @inline refraction_tendency(i, j, m, n, spectral_grid, ::Nothing, N) = 0
 
-@inline function refraction_tendency(i, j, m, n, spectral_grid, D, N)
+@inline function refraction_tendency(i, j, m, n, spectral_grid, R, N)
     @inbounds begin
-        cosφ = D.cosφᶜ[n]
-        sinφ = D.sinφᶜ[n]
+        cosφ = R.directions.cosφᶜ[n]
+        sinφ = R.directions.sinφᶜ[n]
         Δφ = spectral_grid.φ_faces[n + 1] - spectral_grid.φ_faces[n]
         half_Δκ² = (spectral_grid.κ_faces[m + 1]^2 - spectral_grid.κ_faces[m]^2) / 2
     end
 
-    κκ̇⁺ = κ_face_flux_velocity(D, spectral_grid, i, j, m, cosφ, sinφ)
-    κκ̇⁻ = κ_face_flux_velocity(D, spectral_grid, i, j, m - 1, cosφ, sinφ)
+    κκ̇⁺ = κ_face_flux_velocity(R, spectral_grid, i, j, m, cosφ, sinφ)
+    κκ̇⁻ = κ_face_flux_velocity(R, spectral_grid, i, j, m - 1, cosφ, sinφ)
     κ_flux⁺ = κκ̇⁺ * κ_face_action(N, i, j, m, n, κκ̇⁺)
     κ_flux⁻ = κκ̇⁻ * κ_face_action(N, i, j, m - 1, n, κκ̇⁻)
 
-    φ̇⁺ = φ_face_velocity(D, i, j, m, n)
-    φ̇⁻ = φ_face_velocity(D, i, j, m, n - 1)
-    φ_flux⁺ = φ̇⁺ * φ_face_action(N, i, j, m, n, φ̇⁺, D.periodic_φ)
-    φ_flux⁻ = φ̇⁻ * φ_face_action(N, i, j, m, n - 1, φ̇⁻, D.periodic_φ)
+    periodic_φ = R.directions.periodic_φ
+    φ̇⁺ = φ_face_velocity(R, spectral_grid, i, j, m, n)
+    φ̇⁻ = φ_face_velocity(R, spectral_grid, i, j, m, n - 1)
+    φ_flux⁺ = φ̇⁺ * φ_face_action(N, i, j, m, n, φ̇⁺, periodic_φ)
+    φ_flux⁻ = φ̇⁻ * φ_face_action(N, i, j, m, n - 1, φ̇⁻, periodic_φ)
 
     return -(κ_flux⁺ - κ_flux⁻) / half_Δκ² - (φ_flux⁺ - φ_flux⁻) / Δφ
 end
@@ -248,13 +279,13 @@ end
     return κ, kx / κ, ky / κ
 end
 
-@kernel function _compute_tendency!(G, N, grid, spectral_grid, advection, group_velocity, doppler, refraction,
+@kernel function _compute_tendency!(G, N, grid, spectral_grid, advection, group_velocity, doppler, wet, refraction,
                                     sources, source_state, fields, boundary_action, di, dj)
     i, j, m, n = @index(Global, NTuple)
 
     κ, cosφ, sinφ = bin_direction(spectral_grid, m, n)
-    u = BinVelocity{1}(group_velocity.x, doppler, κ, cosφ, sinφ, m, n, di, dj)
-    v = BinVelocity{2}(group_velocity.y, doppler, κ, cosφ, sinφ, m, n, di, dj)
+    u = BinVelocity{1}(group_velocity.x, doppler, wet, κ, cosφ, sinφ, m, n, di, dj)
+    v = BinVelocity{2}(group_velocity.y, doppler, wet, κ, cosφ, sinφ, m, n, di, dj)
     velocities = (; u, v, w = ZeroField(eltype(grid)))
     c = SpectralBin(N, m, n)
     k = size(grid, 3)
@@ -265,7 +296,8 @@ end
     refraction_term = refraction_tendency(i, j, m, n, spectral_grid, refraction, N)
     source = bin_source_tendency(sources, source_state, fields, i, j, m, n)
 
-    @inbounds G[i, j, 1, m, n] = transport + refraction_term + source
+    tendency = transport + refraction_term + source
+    @inbounds G[i, j, 1, m, n] = ifelse(is_wet(wet, i, j), tendency, zero(tendency))
 end
 
 @inline bin_source_tendency(::Nothing, state, fields, i, j, m, n) = 0
