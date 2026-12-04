@@ -32,7 +32,7 @@ end
 ##### SpectralWaveModel
 #####
 
-struct SpectralWaveModel{TS, A, G, SG, C, D, FT, N, HA, SA, CG, S, SS, CO, PS} <: AbstractModel{TS, A}
+struct SpectralWaveModel{TS, A, G, SG, C, D, FT, N, HA, SA, CG, B, S, SS, CO, PS} <: AbstractModel{TS, A}
     architecture :: A
     grid :: G
     spectral_grid :: SG
@@ -44,6 +44,7 @@ struct SpectralWaveModel{TS, A, G, SG, C, D, FT, N, HA, SA, CG, S, SS, CO, PS} <
     horizontal_advection :: HA
     spectral_advection :: SA
     group_velocity :: CG
+    bathymetry :: B
     sources :: S
     source_state :: SS
     coupling :: CO
@@ -54,7 +55,7 @@ end
 """
     SpectralWaveModel(grid, spectral_grid;
                       clock = Clock(grid),
-                      depth = InfiniteDepth(),
+                      depth = nothing,
                       gravitational_acceleration = 9.81,
                       advection = WENO(),
                       horizontal_advection = advection,
@@ -78,13 +79,18 @@ Keyword arguments
 =================
 
 - `clock`: The model clock.
-- `depth`: The water depth that determines the intrinsic group velocity: `InfiniteDepth()`, a number,
-           a function `depth(x, y)`, or a `Field`.
+- `depth`: The water depth, which determines the dispersion relation, the refraction and shoaling of waves
+           over variable bathymetry, and the Q-transform of the `velocities`: `InfiniteDepth()`, a number,
+           a function `depth(x, y)`, a `Field`, or a grid with a vertical coordinate, such as an
+           `ImmersedBoundaryGrid` with a bottom, whose column depth is used. By default, the depth is that of
+           `grid` if it resolves the vertical, that of the grid of `velocities` otherwise, and `InfiniteDepth()`
+           if neither has a vertical coordinate.
 - `gravitational_acceleration`: Gravitational acceleration in the dispersion relation.
 - `advection`: The default for both `horizontal_advection` and `spectral_advection`.
 - `horizontal_advection`: An Oceananigans advection scheme for transport in physical space,
                           or `nothing` for no propagation.
-- `spectral_advection`: `WENO(order=5)` for refraction by the gradients of `velocities`, or `nothing` for no refraction.
+- `spectral_advection`: `WENO(order=5)` for refraction by the gradients of `velocities` and of `depth`,
+                        or `nothing` for no refraction.
 - `sources`: A source term, a [`SourceTermSet`](@ref), [`PrecomputedSources`](@ref), or `nothing`.
 - `velocities`: The Lagrangian-mean velocities that Doppler-shift and refract the waves: `nothing`,
                 a `NamedTuple` or [`PrescribedVelocities`](@ref) with `u` and `v`, or [`PseudomomentumVelocities`](@ref).
@@ -116,7 +122,7 @@ SpectralWaveModel{CPU, Float64}(time = 0 seconds, iteration = 0)
 """
 function SpectralWaveModel(grid::AbstractGrid, spectral_grid::AbstractSpectralGrid;
                            clock = Clock(grid),
-                           depth = InfiniteDepth(),
+                           depth = nothing,
                            gravitational_acceleration = default_gravitational_acceleration,
                            advection = WENO(),
                            horizontal_advection = advection,
@@ -131,15 +137,17 @@ function SpectralWaveModel(grid::AbstractGrid, spectral_grid::AbstractSpectralGr
     g = convert(FT, gravitational_acceleration)
 
     horizontal_advection = materialize_horizontal_advection(horizontal_advection, grid)
+    velocities = materialize_velocities(velocities)
+    depth = isnothing(depth) ? default_depth(grid, velocities) : depth
     depth = materialize_depth(depth, grid)
 
     action = WaveActionField(grid, spectral_grid)
     tendencies = WaveActionField(grid, spectral_grid)
 
-    velocities = materialize_velocities(velocities)
     coupling = WaveCurrentCoupling(velocities, grid, spectral_grid, depth)
     validate_spectral_advection(spectral_advection)
     group_velocity = group_velocity_tables(grid, spectral_grid, depth, g)
+    bathymetry = BathymetricRefraction(depth, grid, spectral_grid, spectral_advection, g)
 
     sources = with_float_type(FT, sources)
     state = source_state(sources, grid, spectral_grid, FT)
@@ -148,7 +156,7 @@ function SpectralWaveModel(grid::AbstractGrid, spectral_grid::AbstractSpectralGr
 
     model = SpectralWaveModel(arch, grid, spectral_grid, clock, depth, g, action, tendencies,
                               horizontal_advection, spectral_advection,
-                              group_velocity, sources, state, coupling,
+                              group_velocity, bathymetry, sources, state, coupling,
                               propagation_smoothing, timestepper)
 
     update_coupling!(model)

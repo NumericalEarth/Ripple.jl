@@ -3,6 +3,7 @@
 #####
 #####     ∂t N = - ∇ₓ ⋅ (c N) - (1/κ) ∂κ (κ κ̇ N) - ∂φ (φ̇ N)
 #####
+##### where κ̇ and φ̇ include refraction by currents and by bathymetry (see bathymetric_refraction.jl).
 ##### Physical transport uses Oceananigans' advection schemes: each spectral bin is a tracer that is
 ##### advected by the velocity c = (cᵍ + k ⋅ ∂κU) k̂ + U, where cᵍ is the intrinsic group speed and U is
 ##### the Doppler velocity. Spectral transport, or refraction, uses fifth-order WENO reconstruction.
@@ -147,46 +148,65 @@ end
 @inline along_wave_strain(D, i, j, m, cosφ, sinφ) =
     @inbounds cosφ^2 * D.∂xUx[i, j, m] + cosφ * sinφ * (D.∂xUy[i, j, m] + D.∂yUx[i, j, m]) + sinφ^2 * D.∂yUy[i, j, m]
 
-# κ κ̇ = -κ² k̂ ⋅ ∇U ⋅ k̂ at the wavenumber face between the cells m and m+1
-@inline function κ_face_flux_velocity(D, spectral_grid, i, j, m, cosφ, sinφ)
+# κ κ̇ = -κ² k̂ ⋅ ∇U ⋅ k̂ due to currents at the wavenumber face between the cells m and m+1
+@inline current_κκ̇(::Nothing, spectral_grid, i, j, m, κᶠ, cosφ, sinφ) = zero(κᶠ)
+
+@inline function current_κκ̇(D, spectral_grid, i, j, m, κᶠ, cosφ, sinφ)
     Nκ = length(spectral_grid.κ)
     m⁻ = clamped_index(m, Nκ)
     m⁺ = clamped_index(m + 1, Nκ)
     strain = (along_wave_strain(D, i, j, m⁻, cosφ, sinφ) + along_wave_strain(D, i, j, m⁺, cosφ, sinφ)) / 2
-    @inbounds κᶠ = spectral_grid.κ_faces[m + 1]
-    interior_face = (m >= 1) & (m < Nκ)
-    return ifelse(interior_face, -κᶠ^2 * strain, zero(strain))
+    return -κᶠ^2 * strain
 end
 
-# φ̇ = cosφ sinφ (∂x Ux - ∂y Uy) + sin²φ ∂x Uy - cos²φ ∂y Ux at the direction face between the cells n and n+1
-@inline function φ_face_velocity(D, i, j, m, n)
-    Nφ = length(D.cosφᶜ)
-    @inbounds cosφ = D.cosφᶠ[n + 1]
-    @inbounds sinφ = D.sinφᶠ[n + 1]
-    φ̇ = @inbounds cosφ * sinφ * (D.∂xUx[i, j, m] - D.∂yUy[i, j, m]) + sinφ^2 * D.∂xUy[i, j, m] - cosφ^2 * D.∂yUx[i, j, m]
-    interior_face = D.periodic_φ | ((n >= 1) & (n < Nφ))
+# κ κ̇ at the wavenumber face between the cells m and m+1, due to currents and bathymetry
+@inline function κ_face_flux_velocity(R, spectral_grid, i, j, m, cosφ, sinφ)
+    Nκ = length(spectral_grid.κ)
+    @inbounds κᶠ = spectral_grid.κ_faces[m + 1]
+    κκ̇ = current_κκ̇(R.currents, spectral_grid, i, j, m, κᶠ, cosφ, sinφ) +
+         bathymetric_κκ̇(R.bathymetry, i, j, κᶠ, cosφ, sinφ)
+    interior_face = (m >= 1) & (m < Nκ)
+    return ifelse(interior_face, κκ̇, zero(κκ̇))
+end
+
+# φ̇ = cosφ sinφ (∂x Ux - ∂y Uy) + sin²φ ∂x Uy - cos²φ ∂y Ux due to currents
+@inline current_φ̇(::Nothing, i, j, m, cosφ, sinφ) = 0
+
+@inline current_φ̇(D, i, j, m, cosφ, sinφ) =
+    @inbounds cosφ * sinφ * (D.∂xUx[i, j, m] - D.∂yUy[i, j, m]) + sinφ^2 * D.∂xUy[i, j, m] - cosφ^2 * D.∂yUx[i, j, m]
+
+# φ̇ at the direction face between the cells n and n+1, due to currents and bathymetry
+@inline function φ_face_velocity(R, spectral_grid, i, j, m, n)
+    directions = R.directions
+    Nφ = length(directions.cosφᶜ)
+    @inbounds cosφ = directions.cosφᶠ[n + 1]
+    @inbounds sinφ = directions.sinφᶠ[n + 1]
+    @inbounds κ = spectral_grid.κ[m]
+    φ̇ = current_φ̇(R.currents, i, j, m, cosφ, sinφ) + bathymetric_φ̇(R.bathymetry, i, j, κ, cosφ, sinφ)
+    interior_face = directions.periodic_φ | ((n >= 1) & (n < Nφ))
     return ifelse(interior_face, φ̇, zero(φ̇))
 end
 
 @inline refraction_tendency(i, j, m, n, spectral_grid, ::Nothing, N) = 0
 
-@inline function refraction_tendency(i, j, m, n, spectral_grid, D, N)
+@inline function refraction_tendency(i, j, m, n, spectral_grid, R, N)
     @inbounds begin
-        cosφ = D.cosφᶜ[n]
-        sinφ = D.sinφᶜ[n]
+        cosφ = R.directions.cosφᶜ[n]
+        sinφ = R.directions.sinφᶜ[n]
         Δφ = spectral_grid.φ_faces[n + 1] - spectral_grid.φ_faces[n]
         half_Δκ² = (spectral_grid.κ_faces[m + 1]^2 - spectral_grid.κ_faces[m]^2) / 2
     end
 
-    κκ̇⁺ = κ_face_flux_velocity(D, spectral_grid, i, j, m, cosφ, sinφ)
-    κκ̇⁻ = κ_face_flux_velocity(D, spectral_grid, i, j, m - 1, cosφ, sinφ)
+    κκ̇⁺ = κ_face_flux_velocity(R, spectral_grid, i, j, m, cosφ, sinφ)
+    κκ̇⁻ = κ_face_flux_velocity(R, spectral_grid, i, j, m - 1, cosφ, sinφ)
     κ_flux⁺ = κκ̇⁺ * κ_face_action(N, i, j, m, n, κκ̇⁺)
     κ_flux⁻ = κκ̇⁻ * κ_face_action(N, i, j, m - 1, n, κκ̇⁻)
 
-    φ̇⁺ = φ_face_velocity(D, i, j, m, n)
-    φ̇⁻ = φ_face_velocity(D, i, j, m, n - 1)
-    φ_flux⁺ = φ̇⁺ * φ_face_action(N, i, j, m, n, φ̇⁺, D.periodic_φ)
-    φ_flux⁻ = φ̇⁻ * φ_face_action(N, i, j, m, n - 1, φ̇⁻, D.periodic_φ)
+    periodic_φ = R.directions.periodic_φ
+    φ̇⁺ = φ_face_velocity(R, spectral_grid, i, j, m, n)
+    φ̇⁻ = φ_face_velocity(R, spectral_grid, i, j, m, n - 1)
+    φ_flux⁺ = φ̇⁺ * φ_face_action(N, i, j, m, n, φ̇⁺, periodic_φ)
+    φ_flux⁻ = φ̇⁻ * φ_face_action(N, i, j, m, n - 1, φ̇⁻, periodic_φ)
 
     return -(κ_flux⁺ - κ_flux⁻) / half_Δκ² - (φ_flux⁺ - φ_flux⁻) / Δφ
 end

@@ -68,6 +68,40 @@ function materialize_depth(depth, grid)
     return depth_field
 end
 
+# The depth of the water column below a grid with a resolved vertical coordinate,
+# such as an `ImmersedBoundaryGrid` with a bottom
+function materialize_depth(depth_grid::AbstractGrid, grid)
+    size(depth_grid)[1:2] == size(grid)[1:2] ||
+        throw(ArgumentError("the depth grid must match the model grid in the horizontal"))
+    depth = column_depth(depth_grid)
+    depth isa Number && return materialize_depth(depth, grid)
+    Nx, Ny, _ = size(grid)
+    return materialize_depth(reshape(Array(depth), Nx, Ny, 1), grid)
+end
+
+"""
+    default_depth(grid, velocities)
+
+Return the grid that determines the water depth when the model `depth` is not given: the model `grid`
+if it resolves the vertical, the grid of the `velocities` otherwise, or `InfiniteDepth()` if neither has a
+vertical coordinate. With a single depth, the dispersion relation, the refraction by bathymetry,
+and the Q-transform are consistent.
+"""
+function default_depth(grid, velocities)
+    topology(grid, 3) === Flat || return grid
+    vertical_grid = velocities_vertical_grid(velocities)
+    isnothing(vertical_grid) && return InfiniteDepth()
+    return vertical_grid
+end
+
+velocities_vertical_grid(::Nothing) = nothing
+velocities_vertical_grid(velocities::PseudomomentumVelocities) = velocities.q_grid
+
+function velocities_vertical_grid(velocities::PrescribedVelocities)
+    isnothing(velocities.q_grid) || return velocities.q_grid
+    return velocity_grid(velocities.u)
+end
+
 # Depth as a number or an (Nx, Ny) array, for use in kernels
 depth_values(depth::Number) = depth
 depth_values(depth::AbstractField) = view(interior(depth), :, :, 1)

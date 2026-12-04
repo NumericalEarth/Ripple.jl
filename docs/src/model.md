@@ -64,7 +64,10 @@ size `(Nx + 2Hx, Ny + 2Hy, 1, Nκ, Nφ)` that includes halo cells.
 ## Transport
 
 `horizontal_advection` is an Oceananigans advection scheme, or `nothing` for models without propagation.
-`depth` sets the group velocity: [`InfiniteDepth`](@ref) by default, or a number, function, or `Field`.
+`depth` sets the dispersion relation, the group velocity, refraction and shoaling over variable bathymetry,
+and the Q-transform: a number, function, `Field`, or a grid with a bottom such as an `ImmersedBoundaryGrid`.
+By default it is the depth of the model grid, or of the grid of the `velocities`, and [`InfiniteDepth`](@ref)
+if neither resolves the vertical.
 [`SpatialAveraging`](@ref) alleviates the "garden sprinkler effect".
 
 ## Currents
