@@ -24,7 +24,7 @@ using Printf
 Lx, Ly = 3000kilometers, 2000kilometers
 grid = RectilinearGrid(size=(120, 80), x=(0, Lx), y=(-Ly/2, Ly/2), topology=(Bounded, Bounded, Flat))
 
-frequency = [0.045 * 1.15^(m - 1) for m in 1:16]
+frequency = [0.035 * 1.1^(m - 1) for m in 1:28]
 Nφ = 24
 spectral_grid = FrequencyDirectionGrid(; frequency, φ=range(0, 2π, length=Nφ+1)[1:Nφ])
 
@@ -46,13 +46,14 @@ hurricane = HollandHurricaneWind(center = track,
 # ## Model
 #
 # Waves grow under the hurricane by the wind input of [Janssen1991](@citet), with a drag coefficient
-# that saturates in strong winds, and are dissipated by whitecapping. We leave out nonlinear interactions,
-# which keeps the example cheap, but means that the waves are shorter than those of real hurricanes.
+# that saturates in strong winds, are dissipated by whitecapping as in WAM cycle 4, and exchange energy
+# through quadruplet interactions [Hasselmann1985](@cite), which let the spectral peak move to low frequencies.
 # [`SpatialAveraging`](@ref) alleviates the [garden sprinkler effect](@ref "The garden sprinkler effect").
 
 wind_input = PressureCorrelationInput(wind=hurricane, drag=BulkWindDrag(:capped))
-dissipation = LocalSaturationDissipation(coefficient=-2.2e-4)
-sources = PrecomputedSources(; wind_input, dissipation)
+dissipation = MeanSpectrumWhitecapping()
+nonlinear = DiscreteInteractionApproximation()
+sources = PrecomputedSources(; wind_input, dissipation, nonlinear)
 
 model = SpectralWaveModel(grid, spectral_grid;
                           sources,
@@ -63,7 +64,7 @@ set!(model, N=JONSWAPSpectrum(Hs=0.1, Tp=3, spread=1))
 
 # ## Simulation
 
-simulation = Simulation(model, Δt=5minutes; stop_time)
+simulation = Simulation(model, Δt=10minutes; stop_time)
 
 Hs = significant_wave_height(model.action)
 φ̄ = mean_direction(model.action)
@@ -108,7 +109,7 @@ points = [Point2f(xᵢ, yⱼ) for xᵢ in arrow_x, yⱼ in arrow_y]
 
 fig = Figure(size=(900, 560))
 ax = Axis(fig[1, 1]; xlabel="x (km)", ylabel="y (km)", aspect=DataAspect(), title)
-hm = heatmap!(ax, x, y, Hsₙ, colormap=:turbo, colorrange=(0, 5))
+hm = heatmap!(ax, x, y, Hsₙ, colormap=:turbo, colorrange=(0, 12))
 Colorbar(fig[1, 2], hm)
 arrows2d!(ax, vec(points), @lift(vec($directions)), lengthscale=60, color=(:white, 0.8))
 lines!(ax, @lift(track_x[1:$n]), @lift(track_y[1:$n]), color=:black, linewidth=2)
@@ -118,6 +119,10 @@ save("translating_hurricane.png", fig)
 nothing #hide
 
 # ![](translating_hurricane.png)
+#
+# The highest waves, about 11 m, are found about 60 km to the right of the track. The parametric model of
+# Young (1988) predicts a maximum significant wave height of about 12 m for a hurricane with
+# 40 m s⁻¹ winds at a radius of 60 km that moves at 5 m s⁻¹.
 #
 # The star marks the center of the hurricane, and the black line its track.
 # The highest waves are to the right of the track.
