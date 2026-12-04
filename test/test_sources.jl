@@ -291,12 +291,21 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         σ = sqrt.(g .* κ)
         @test maximum(abs, transfer) > 0
 
-        # Quadruplet interactions conserve action, energy, and momentum, up to the interpolation
-        # of the interacting waves onto the spectral grid and losses through its high-frequency end
+        # Quadruplets whose waves all lie within the spectral grid conserve action and energy to round-off...
+        interior_action = zeros(1, 1, 30, 36)
+        for m in 8:22, n in 1:36
+            interior_action[1, 1, m, n] = exp(-((m - 15) / 3)^2) * max(cos(cpu_grid.φ[n]), 0)^2 + 1e-3
+        end
+        interior = source_model(dia, spectral_grid, interior_action)
+        interior_transfer = Array(Ripple.computed_source_state(interior.sources, interior))[1, 1, :, :] .* weights
+        @test abs(sum(interior_transfer)) < 1e-12 * sum(abs, interior_transfer)
+        @test abs(sum(σ .* interior_transfer)) < 1e-12 * sum(abs, σ .* interior_transfer)
+
+        # ...and momentum up to the interpolation of the outer waves in direction.
+        # Spectra that reach the end of the grid lose action through its high-frequency end.
         action_transfer = transfer .* weights
-        @test abs(sum(action_transfer)) < 0.02 * sum(abs, action_transfer)
-        @test abs(sum(σ .* action_transfer)) < 0.02 * sum(abs, σ .* action_transfer)
-        @test abs(sum(κ .* cos.(cpu_grid.φ') .* action_transfer)) < 0.05 * sum(abs, κ .* action_transfer)
+        @test abs(sum(κ .* cos.(cpu_grid.φ') .* interior_transfer)) < 0.05 * sum(abs, κ .* interior_transfer)
+        @test abs(sum(action_transfer)) < 0.05 * sum(abs, action_transfer)
 
         # ...and move energy from the peak of the spectrum towards lower frequencies
         frequency_transfer = vec(sum(σ .* action_transfer, dims=2))

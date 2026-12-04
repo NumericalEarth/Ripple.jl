@@ -36,16 +36,26 @@ end
     DiscreteInteractionApproximation(method=SymmetricQuadruplet())
 
 Nonlinear transfer of wave action by resonant quadruplet interactions, computed with the discrete
-interaction approximation of Hasselmann et al. (1985). For each of the two mirror-image quadruplets,
-the transfer of the variance spectrum ``E(f, φ)`` is
+interaction approximation of Hasselmann et al. (1985) as implemented in WAVEWATCH III (`w3snl1md`).
+For each of the two mirror-image quadruplets, the transfer of the variance spectrum ``E(f, φ)`` is
 
 ```math
-δS = C g^{-4} f^{11} \\left [ E² \\left ( \\frac{E_+}{(1 + λ)^4} + \\frac{E_-}{(1 - λ)^4} \\right )
-                           - \\frac{2 E E_+ E_-}{(1 - λ²)^4} \\right ]
+δS = C g^{-4} f^{11} E \\left [ E \\left ( \\frac{E_+}{(1 + λ)^4} + \\frac{E_-}{(1 - λ)^4} \\right )
+                              - \\frac{2 E_+ E_-}{(1 - λ²)^4} \\right ] ,
 ```
 
-which is removed from the central wave, ``-2 δS``, and added to the two outer waves, ``+δS``.
-``E_±`` are interpolated bilinearly from the four surrounding spectral cells, among which the gain is distributed.
+which is removed from the central wave, ``-2 δS``, and added to each of the two outer waves, ``+δS``.
+The outer waves ``E_±`` are interpolated from the four surrounding spectral cells, linearly in frequency and
+direction, and the gains are distributed among those cells with the same weights.
+
+The transfer is computed for cell-integrated wave action: the central cell loses action ``2 Q / σ``
+and each outer wave gains ``Q / σ``, where ``Q = δS Δf Δφ`` is the transfer integrated over the central cell.
+Because the interpolation is linear in frequency, quadruplets whose waves all lie within the spectral grid
+conserve wave action and energy to round-off.
+
+As in WAVEWATCH III, outer waves above the highest frequency of the grid are given an ``f^{-5}`` tail, gains
+below the lowest or above the highest frequency are lost, and quadruplets centered above the highest frequency
+contribute their gains to the grid.
 
 Requires a `FrequencyDirectionGrid` with geometrically-spaced frequencies and uniformly-spaced directions.
 """
@@ -58,7 +68,7 @@ DiscreteInteractionApproximation() = DiscreteInteractionApproximation(SymmetricQ
 with_float_type(FT, s::SymmetricQuadruplet) =
     SymmetricQuadruplet(ntuple(i -> convert(FT, getfield(s, i)), fieldcount(typeof(s)))...)
 
-function source_state(::DiscreteInteractionApproximation, grid, spectral_grid, FT)
+function validate_dia_grid(spectral_grid)
     spectral_grid isa FrequencyDirectionGrid ||
         throw(ArgumentError("DiscreteInteractionApproximation requires a FrequencyDirectionGrid"))
 
@@ -69,6 +79,17 @@ function source_state(::DiscreteInteractionApproximation, grid, spectral_grid, F
         throw(ArgumentError("DiscreteInteractionApproximation requires geometrically-spaced frequencies " *
                             "and uniformly-spaced directions"))
 
+    return first(ratios)
+end
+
+# Number of frequencies above the grid whose quadruplets reach into the grid through the lower outer wave
+function number_of_tail_frequencies(spectral_grid, quadruplet)
+    ratio = validate_dia_grid(spectral_grid)
+    return ceil(Int, -log(1 - quadruplet.frequency_offset) / log(ratio))
+end
+
+function source_state(s::DiscreteInteractionApproximation, grid, spectral_grid, FT)
+    validate_dia_grid(spectral_grid)
     Nx, Ny, _ = size(grid)
     Nf, Nφ = coordinate_size(spectral_grid)
     return zeros(architecture(grid), FT, Nx, Ny, Nf, Nφ)
@@ -76,114 +97,149 @@ end
 
 function compute_source_state!(transfer, s::DiscreteInteractionApproximation, fields)
     grid = fields.grid
+    spectral_grid = fields.spectral_grid
+    Nx, Ny, Nf, Nφ = size(transfer)
+    Nt = number_of_tail_frequencies(spectral_grid, s.method)
     fill!(transfer, 0)
-    launch!(architecture(grid), grid, size(transfer), _compute_quadruplet_transfer!,
-            transfer, fields.action.data, fields.spectral_grid, s.method)
+    launch!(architecture(grid), grid, (Nx, Ny, Nf + Nt, Nφ), _compute_quadruplet_transfer!,
+            transfer, fields.action.data, spectral_grid, s.method)
     return nothing
 end
 
-# The variance spectrum per frequency and direction is E(f, φ) = Ψ κ dκ/df with Ψ = σ N / g,
-# so that E = (4π σ⁴ / g³) N in deep water, where κ = σ² / g.
-@inline energy_per_action(σ, g) = 4 * convert(typeof(σ), π) * σ^4 / g^3
+const dia_tail_exponent = 5
 
-@inline deep_water_frequency(grid, m, g) = @inbounds sqrt(g * grid.κ[m])
+# Ratio between successive frequencies of a geometrically-spaced grid
+@inline frequency_ratio(grid) = @inbounds grid.frequency[2] / grid.frequency[1]
+
+# Frequency of the m-th cell of the geometric grid, extended beyond its ends
+@inline extended_frequency(grid, m) = @inbounds grid.frequency[1] * frequency_ratio(grid)^(m - 1)
+
+# Width of the m-th frequency cell of the grid, extended geometrically beyond its last cell
+@inline function extended_frequency_width(grid, m)
+    Nf, _ = coordinate_size(grid)
+    m̃ = min(m, Nf)
+    @inbounds Δf = grid.frequency_faces[m̃ + 1] - grid.frequency_faces[m̃]
+    return Δf * frequency_ratio(grid)^(m - m̃)
+end
+
+# Energy per unit action density E(f, φ) / N in the cell m: the variance in the cell is
+# ∫∫ E df dφ = ∫∫ σ N / g d²k, so that E / N = σ (κ₂² - κ₁²) / (2 g Δf)
+@inline function energy_per_action(grid, m, g)
+    FT = eltype(grid.frequency)
+    @inbounds begin
+        σ = 2 * convert(FT, π) * grid.frequency[m]
+        Δf = grid.frequency_faces[m + 1] - grid.frequency_faces[m]
+        Δκ² = grid.κ_faces[m + 1]^2 - grid.κ_faces[m]^2
+    end
+    return σ * Δκ² / (2 * g * Δf)
+end
+
+# The variance spectrum E(f, φ) in cell (m, n), extended by zero below the grid
+# and by an f⁻⁵ tail above it
+@inline function extended_energy(N, i, j, grid, m, n, g)
+    Nf, _ = coordinate_size(grid)
+    FT = eltype(N)
+    m̃ = clamp(m, 1, Nf)
+    E = @inbounds energy_per_action(grid, m̃, g) * max(N[i, j, 1, m̃, n], zero(FT))
+    tail = frequency_ratio(grid)^(-dia_tail_exponent * max(m - Nf, 0))
+    return ifelse(m < 1, zero(FT), E * tail)
+end
 
 """
-    bilinear_spectral_stencil(grid, σ, φ, g)
+    linear_spectral_stencil(grid, f, φ)
 
-Return whether the angular frequency `σ` lies within the frequencies of `grid`, along with the indices
-`(m₁, m₂, n₁, n₂)` of the four spectral cells that surround `(σ, φ)` and their bilinear weights.
+Return the indices `(m, n)` of the cell with the largest frequency and direction below `(f, φ)`
+on the geometrically-extended spectral grid, along with the interpolation weights `(wᶠ, wᵠ)`
+of the cells `m + 1` and `n + 1`. Weights are linear in frequency and direction.
 """
-@inline function bilinear_spectral_stencil(grid, σ, φ, g)
-    Nf, Nφ = coordinate_size(grid)
-    FT = typeof(σ)
-    σ₁ = deep_water_frequency(grid, 1, g)
-    σ₂ = deep_water_frequency(grid, 2, g)
-    σ_max = deep_water_frequency(grid, Nf, g)
-    in_range = (σ >= σ₁) & (σ <= σ_max)
-    σ = clamp(σ, σ₁, σ_max)
-
-    fractional_m = 1 + log(σ / σ₁) / log(σ₂ / σ₁)
-    m₁ = clamp(unsafe_trunc(Int, fractional_m), 1, Nf - 1)
-    m₂ = m₁ + 1
-    wᵐ = fractional_m - m₁
+@inline function linear_spectral_stencil(grid, f, φ)
+    _, Nφ = coordinate_size(grid)
+    FT = typeof(f)
+    @inbounds f₁ = grid.frequency[1]
+    m = 1 + floor(Int, log(f / f₁) / log(frequency_ratio(grid)) + sqrt(eps(FT)))
+    f⁻ = extended_frequency(grid, m)
+    f⁺ = extended_frequency(grid, m + 1)
+    wᶠ = clamp((f - f⁻) / (f⁺ - f⁻), zero(FT), one(FT))
 
     @inbounds φ₁ = grid.φ[1]
     Δφ = 2 * convert(FT, π) / Nφ
     fractional_n = mod(φ - φ₁, 2 * convert(FT, π)) / Δφ
     whole_n = unsafe_trunc(Int, fractional_n)
-    n₁ = mod(whole_n, Nφ) + 1
-    n₂ = ifelse(n₁ == Nφ, 1, n₁ + 1)
-    wⁿ = fractional_n - whole_n
+    n = mod(whole_n, Nφ) + 1
+    wᵠ = fractional_n - whole_n
 
-    weights = ((1 - wᵐ) * (1 - wⁿ), wᵐ * (1 - wⁿ), (1 - wᵐ) * wⁿ, wᵐ * wⁿ)
-    return in_range, (m₁, m₂, n₁, n₂), weights
+    return (m, n), (wᶠ, wᵠ)
 end
 
-@inline function interpolate_energy(N, i, j, grid, (m₁, m₂, n₁, n₂), (w₁₁, w₂₁, w₁₂, w₂₂), g)
-    E₁ = energy_per_action(deep_water_frequency(grid, m₁, g), g)
-    E₂ = energy_per_action(deep_water_frequency(grid, m₂, g), g)
-    Z = zero(eltype(N))
-    return @inbounds w₁₁ * E₁ * max(N[i, j, 1, m₁, n₁], Z) +
-                     w₂₁ * E₂ * max(N[i, j, 1, m₂, n₁], Z) +
-                     w₁₂ * E₁ * max(N[i, j, 1, m₁, n₂], Z) +
-                     w₂₂ * E₂ * max(N[i, j, 1, m₂, n₂], Z)
+@inline next_direction(n, Nφ) = ifelse(n == Nφ, 1, n + 1)
+
+@inline function interpolate_energy(N, i, j, grid, (m, n), (wᶠ, wᵠ), g)
+    _, Nφ = coordinate_size(grid)
+    n⁺ = next_direction(n, Nφ)
+    return (1 - wᶠ) * (1 - wᵠ) * extended_energy(N, i, j, grid, m, n, g) +
+                 wᶠ * (1 - wᵠ) * extended_energy(N, i, j, grid, m + 1, n, g) +
+           (1 - wᶠ) * wᵠ * extended_energy(N, i, j, grid, m, n⁺, g) +
+                 wᶠ * wᵠ * extended_energy(N, i, j, grid, m + 1, n⁺, g)
 end
 
-@inline function distribute_transfer!(transfer, i, j, grid, (m₁, m₂, n₁, n₂), (w₁₁, w₂₁, w₁₂, w₂₂), δS, g)
-    E₁ = energy_per_action(deep_water_frequency(grid, m₁, g), g)
-    E₂ = energy_per_action(deep_water_frequency(grid, m₂, g), g)
-    @inbounds begin
-        @atomic transfer[i, j, m₁, n₁] += w₁₁ * δS / E₁
-        @atomic transfer[i, j, m₂, n₁] += w₂₁ * δS / E₂
-        @atomic transfer[i, j, m₁, n₂] += w₁₂ * δS / E₁
-        @atomic transfer[i, j, m₂, n₂] += w₂₂ * δS / E₂
+# Add `action` (cell-integrated wave action per unit time) to cell (m, n), if it is within the grid
+@inline function deposit_action!(transfer, i, j, grid, m, n, action)
+    Nf, _ = coordinate_size(grid)
+    if 1 <= m <= Nf
+        @inbounds @atomic transfer[i, j, m, n] += action / spectral_cell_measure(grid, m, n)
     end
     return nothing
 end
 
-# Each (i, j, m, n) is the central wave of two mirror-image quadruplets. The transfer is scattered
-# to the central cell and to the cells that surround the two outer waves, hence the atomic updates.
+@inline function distribute_action!(transfer, i, j, grid, (m, n), (wᶠ, wᵠ), action)
+    _, Nφ = coordinate_size(grid)
+    n⁺ = next_direction(n, Nφ)
+    deposit_action!(transfer, i, j, grid, m, n, (1 - wᶠ) * (1 - wᵠ) * action)
+    deposit_action!(transfer, i, j, grid, m + 1, n, wᶠ * (1 - wᵠ) * action)
+    deposit_action!(transfer, i, j, grid, m, n⁺, (1 - wᶠ) * wᵠ * action)
+    deposit_action!(transfer, i, j, grid, m + 1, n⁺, wᶠ * wᵠ * action)
+    return nothing
+end
+
+# Each (i, j, m, n) is the central wave of two mirror-image quadruplets, with m extending above the grid.
+# The transfer is scattered to the central cell and to the cells that surround the outer waves,
+# hence the atomic updates.
 @kernel function _compute_quadruplet_transfer!(transfer, N, grid, quadruplet)
     i, j, m, n = @index(Global, NTuple)
 
     g = quadruplet.gravitational_acceleration
     λ = quadruplet.frequency_offset
     FT = eltype(N)
-    π_FT = convert(FT, π)
 
-    @inbounds Nᵢⱼ = N[i, j, 1, m, n]
-    σ = deep_water_frequency(grid, m, g)
+    f = extended_frequency(grid, m)
+    σ = 2 * convert(FT, π) * f
     @inbounds φ = grid.φ[n]
-    f = σ / 2π_FT
-    E = energy_per_action(σ, g) * Nᵢⱼ
+    E = extended_energy(N, i, j, grid, m, n, g)
 
     plus_weight = 1 / (1 + λ)^4
     minus_weight = 1 / (1 - λ)^4
     cross_weight = 2 * plus_weight * minus_weight
     coefficient = quadruplet.coefficient / g^4
 
-    if Nᵢⱼ > 0
+    # Converts the transfer of variance density δS into cell-integrated action
+    action_per_transfer = extended_frequency_width(grid, m) * (2 * convert(FT, π) / size(grid.φ, 1)) * g / σ
+
+    if E > 0
         for mirror in (1, -1)
             φ⁺ = φ + mirror * quadruplet.direction_offset_plus
             φ⁻ = φ - mirror * quadruplet.direction_offset_minus
-            in_range⁺, cells⁺, weights⁺ = bilinear_spectral_stencil(grid, (1 + λ) * σ, φ⁺, g)
-            in_range⁻, cells⁻, weights⁻ = bilinear_spectral_stencil(grid, (1 - λ) * σ, φ⁻, g)
+            cells⁺, weights⁺ = linear_spectral_stencil(grid, (1 + λ) * f, φ⁺)
+            cells⁻, weights⁻ = linear_spectral_stencil(grid, (1 - λ) * f, φ⁻)
 
-            if in_range⁺ | in_range⁻
-                E⁺ = ifelse(in_range⁺, interpolate_energy(N, i, j, grid, cells⁺, weights⁺, g), zero(FT))
-                E⁻ = ifelse(in_range⁻, interpolate_energy(N, i, j, grid, cells⁻, weights⁻, g), zero(FT))
+            E⁺ = interpolate_energy(N, i, j, grid, cells⁺, weights⁺, g)
+            E⁻ = interpolate_energy(N, i, j, grid, cells⁻, weights⁻, g)
 
-                interaction = E * (E * (E⁺ * plus_weight + E⁻ * minus_weight) - E⁺ * E⁻ * cross_weight)
-                δS = coefficient * f^11 * interaction
+            interaction = E * (E * (E⁺ * plus_weight + E⁻ * minus_weight) - E⁺ * E⁻ * cross_weight)
+            δA = coefficient * f^11 * interaction * action_per_transfer
 
-                # The central wave loses half as much when one of the outer waves is outside the grid
-                loss = ifelse(in_range⁺ & in_range⁻, 2δS, δS)
-                @inbounds @atomic transfer[i, j, m, n] -= loss / energy_per_action(σ, g)
-
-                in_range⁺ && distribute_transfer!(transfer, i, j, grid, cells⁺, weights⁺, δS, g)
-                in_range⁻ && distribute_transfer!(transfer, i, j, grid, cells⁻, weights⁻, δS, g)
-            end
+            deposit_action!(transfer, i, j, grid, m, n, -2δA)
+            distribute_action!(transfer, i, j, grid, cells⁺, weights⁺, δA)
+            distribute_action!(transfer, i, j, grid, cells⁻, weights⁻, δA)
         end
     end
 end
