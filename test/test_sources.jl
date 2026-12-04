@@ -259,7 +259,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         Ψ = [sqrt(g * cpu_grid.κ[m]) * action * weights[m, n] / g for m in 1:8, n in 1:8]
         E = sum(Ψ)
         κ̄ = (sum(Ψ[m, n] * sqrt(cpu_grid.κ[m]) for m in 1:8, n in 1:8) / E)^2
-        σ̄ = (sum(Ψ[m, n] * sqrt(sqrt(g * cpu_grid.κ[m])) for m in 1:8, n in 1:8) / E)^2
+        σ̄ = sum(Ψ[m, n] * sqrt(g * cpu_grid.κ[m]) for m in 1:8, n in 1:8) / E
         κ = cpu_grid.κ[5]
         _, damping = source_split(model.sources, model, 1, 1, 5, 3)
         @test damping ≈ 2.1 * (E * κ̄^2)^2 * σ̄ * (0.4 * κ / κ̄ + 0.6 * (κ / κ̄)^2)
@@ -353,5 +353,79 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         end
         @test all(isfinite, host(model.action))
         @test host(significant_wave_height(model.action))[1] > initial_height
+    end
+
+    @testset "SourceLimiter and HighFrequencyTail" begin
+        U = 20
+        spectral_grid = frequency_grid(Nf=36, Nφ=12)
+        cpu_grid = cpu(spectral_grid)
+        wind_input = PressureCorrelationInput(wind=U)
+        nonlinear = DiscreteInteractionApproximation()
+        spectrum = JONSWAPSpectrum(Hs=0.5, Tp=4)
+
+        limited = source_model(PrecomputedSources(; wind_input, nonlinear, high_frequency_tail=nothing), spectral_grid, spectrum)
+        unlimited = source_model(PrecomputedSources(; wind_input, nonlinear, limiter=nothing, high_frequency_tail=nothing),
+                                 spectral_grid, spectrum)
+
+        # The net source of E(f, φ) is bounded by C g u★ f̄ f⁻⁴, with f̄ the energy-weighted mean frequency
+        N = host(limited.action)[1, 1, :, :]
+        f = cpu_grid.frequency
+        variance = 2π .* f .* N .* host(spectral_cell_measures(spectral_grid)) ./ g
+        f̄ = sum(variance .* f) / sum(variance)
+        u★ = friction_velocity(BulkWindDrag(), U)
+        any_limited = false
+
+        for m in 1:36, n in (1, 4, 7)
+            bound = 5e-7 * g * u★ * f̄ / f[m]^4 / Ripple.energy_per_action(cpu_grid, m, g)
+            net = source_tendency(unlimited.sources, unlimited, 1, 1, m, n)
+            @test source_tendency(limited.sources, limited, 1, 1, m, n) ≈ clamp(net, -bound, bound)
+            any_limited |= abs(net) > bound
+        end
+
+        @test any_limited
+
+        # The tail of the variance spectrum above max(2.5 f̄, 4 g / (28 × 2π u★)) decays as f⁻⁵ after each time step
+        sources = PrecomputedSources(; wind_input, nonlinear)
+        model = source_model(sources, spectral_grid, spectrum; timestepper=:SemiImplicitEuler)
+        time_step!(model, 60)
+        N = host(model.action)[1, 1, :, 1]
+        E = [Ripple.energy_per_action(cpu_grid, m, g) * N[m] for m in 1:36]
+        tail_frequency = max(2.5 * f̄, 4 * g / (28 * 2π * u★))
+        tail = findfirst(>(tail_frequency), f)
+        @test tail < 36
+        @test E[tail+1:end] ./ E[tail:end-1] ≈ fill(1.1^-5, 36 - tail)
+
+        @test_throws ArgumentError PrecomputedSources(; wind_input=LinearWindInput(rate=1), limiter=SourceLimiter())
+        @test PrecomputedSources(; wind_input=LinearWindInput(rate=1)).limiter === nothing
+    end
+
+    @testset "Duration-limited growth" begin
+        # A single column with the source terms of WAM cycle 4 (ST3 in WAVEWATCH III)
+        function grow(U, Δt, duration)
+            spectral_grid = frequency_grid(Nf=36, Nφ=24, minimum_frequency=0.03)
+            sources = PrecomputedSources(wind_input = PressureCorrelationInput(wind=U),
+                                         dissipation = MeanSpectrumWhitecapping(),
+                                         nonlinear = DiscreteInteractionApproximation())
+            model = source_model(sources, spectral_grid, JONSWAPSpectrum(Hs=0.1, Tp=2.5, spread=0.5);
+                                 timestepper=:SemiImplicitEuler)
+            for _ in 1:round(Int, duration / Δt)
+                time_step!(model, Δt)
+            end
+            return host(significant_wave_height(model.action))[1]
+        end
+
+        # Kahma and Calkoen (1992): g² E / U⁴ = 5.2e-7 χ^0.9 and U ωₚ / g = 13.7 χ^-0.27 with χ = g X / U²,
+        # converted to duration t with the peak group velocity, g t / U = 37.5 χ^0.73
+        function kahma_calkoen_height(U, t)
+            χ = (0.73 * g * t / U / 27.4)^(1 / 0.73)
+            return 4 * sqrt(5.2e-7 * χ^0.9) * U^2 / g
+        end
+
+        # Growth follows the empirical relation from short to long time steps and in hurricane-force winds
+        for (U, Δt) in ((15, 60), (15, 600), (40, 600))
+            Hs = grow(U, Δt, 12hours)
+            @test isfinite(Hs)
+            @test Hs ≈ kahma_calkoen_height(U, 12hours) rtol=0.3
+        end
     end
 end

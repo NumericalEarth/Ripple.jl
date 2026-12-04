@@ -46,7 +46,7 @@ export
     BulkWindDrag, drag_coefficient, friction_velocity, PressureCorrelationInput,
     WhitecappingDissipation, DepthLimitedBreaking, FrequencyDissipation, WavenumberDissipation,
     BottomFriction, IceDamping, SwellDissipation,
-    LocalSaturationDissipation, MeanSpectrumWhitecapping,
+    LocalSaturationDissipation, MeanSpectrumWhitecapping, SourceLimiter, HighFrequencyTail,
     DiscreteInteractionApproximation, SymmetricQuadruplet,
 
     # Models
