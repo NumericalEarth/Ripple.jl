@@ -146,7 +146,6 @@ function source_state(::PressureCorrelationInput{<:WaveSupportedRoughness}, grid
               wave_stress = zeroth_moment_state(grid))
 end
 
-compute_source_state!(::Nothing, ::PressureCorrelationInput, fields) = nothing
 
 function compute_source_state!(state, s::PressureCorrelationInput{<:WaveSupportedRoughness}, fields)
     grid = fields.grid

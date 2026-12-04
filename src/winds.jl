@@ -185,7 +185,7 @@ end
 
 @inline function stationary_vortex_speed(w::StationaryVortexWind, r)
     radius = w.diameter / 2
-    peak_radius = 0.45radius
+    peak_radius = 9 * radius / 20
     width = w.radial_width * radius
     eye = 1 - exp(-(r / max(width, eps(width)))^2)
     ring = exp(-((r - peak_radius) / max(width, eps(width)))^2)

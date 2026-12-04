@@ -20,7 +20,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         N = WaveActionField(column_grid(), spectral_grid)
         for (Hs, Tp, gamma) in ((2, 8, 3.3), (5, 12, 1), (1, 5, 5))
             set!(N, JONSWAPSpectrum(; Hs, Tp, gamma, direction=π / 5, spread=0.3))
-            @test host(significant_wave_height(N))[1] ≈ Hs rtol=0.05
+            @test host(significant_wave_height(N))[1] ≈ Hs rtol=0.01
             @test host(mean_direction(N))[1] ≈ π / 5 rtol=1e-3
             @test host(peak_period(N))[1] ≈ Tp rtol=0.06
         end
@@ -78,6 +78,33 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
 
         cartesian = CartesianWaveVectorGrid(kx=[1.0], ky=[1.0])
         @test wind_directional_weight(cartesian, 1, 1, 0.0, 2) ≈ 1 / 2
+
+        # Single-precision weights stay in single precision
+        single = cpu(PolarWaveVectorGrid(arch, Float32; κ=[1.0], φ=range(0, 2π, length=9)[1:8]))
+        for p in 0:4
+            @test wind_directional_weight(single, 1, 2, 0.1f0, p) isa Float32
+        end
+
+        # Directional weights are exact cell averages only for integer powers
+        @test_throws ArgumentError ExponentialWindInput(rate=1, spreading_power=1.5)
+        @test_throws ArgumentError PowerLawWindInput(rate=1, spreading_power=1.5)
+    end
+
+    @testset "Array-valued source parameters" begin
+        # Source terms are rebuilt field by field when they move between architectures
+        rate = fill(0.5, 1, 1)
+        source = Ripple.Adapt.adapt(Array{Float32}, LinearWindInput(; rate))
+        @test source isa LinearWindInput
+        @test source.rate isa Array{Float32}
+        friction = Ripple.Adapt.adapt(Array, BottomFriction(rate=0.4, depth=fill(5.0, 1, 1)))
+        @test friction.depth == fill(5.0, 1, 1)
+
+        model = SpectralWaveModel(column_grid(), polar_grid(); advection=nothing,
+                                  sources=SourceTermSet(LinearWindInput(; rate=Oceananigans.Architectures.on_architecture(arch, rate)),
+                                                        IceDamping(rate=0.1, concentration=Oceananigans.Architectures.on_architecture(arch, fill(0.5, 1, 1)))))
+        set!(model, N=1)
+        time_step!(model, 1)
+        @test all(isfinite, host(model.action))
     end
 
     @testset "Idealized wind input and dissipation" begin
@@ -259,20 +286,6 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         action = 0.05
         weights = host(spectral_cell_measures(spectral_grid))
 
-        # Local saturation B = κ⁴ σ N / g
-        saturation(m) = cpu_grid.κ[m]^4 * sqrt(g * cpu_grid.κ[m]) * action / g
-        threshold = saturation(8) / 3
-        local_saturation = LocalSaturationDissipation(coefficient=-2e-5, saturation_threshold=threshold, power=2)
-        model = source_model(local_saturation, spectral_grid, action)
-        for m in (2, 8)
-            σ = sqrt(g * cpu_grid.κ[m])
-            production, damping = source_split(model.sources, model, 1, 1, m, 1)
-            @test production == 0
-            @test damping ≈ 2e-5 * σ * max(saturation(m) / threshold - 1, 0)^2
-        end
-        @test source_split(model.sources, model, 1, 1, 8, 1)[2] > 0
-        @test source_split(model.sources, model, 1, 1, 1, 1)[2] == 0
-
         # Mean steepness ᾱ = E κ̄², with variance-weighted means
         whitecapping = MeanSpectrumWhitecapping()
         model = source_model(whitecapping, spectral_grid, action)
@@ -346,7 +359,62 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         m, n = Tuple(argmin(transfer))
         production, damping = source_split(model.sources, model, 1, 1, m, n)
         @test production == 0
-        @test damping ≈ min(-transfer[m, n] / host(model.action)[1, 1, m, n], 1)
+        @test damping ≈ -transfer[m, n] / host(model.action)[1, 1, m, n]
+
+        # Conservation to round-off holds across frequency ratios and directional resolutions,
+        # and momentum is conserved up to the directional interpolation
+        for ratio in (1.07, 1.1, 1.15, 1.2), Nφ in (24, 36, 48)
+            Nf = ceil(Int, log(16) / log(ratio)) + 1
+            grid = FrequencyDirectionGrid(arch; frequency=[0.05 * ratio^(m - 1) for m in 1:Nf],
+                                          φ=range(0, 2π, length=Nφ+1)[1:Nφ])
+            f = Array(grid.frequency)
+            φ = Array(grid.φ)
+            N = zeros(1, 1, Nf, Nφ)
+            for m in 1:Nf, n in 1:Nφ
+                x = log(f[m] / 0.4) / log(1.6)
+                N[1, 1, m, n] = abs(x) < 1 ? (1 - x^2)^3 * exp(-2 * sin(φ[n] / 2)^2 / 0.3) : 0.0
+            end
+            model = source_model(dia, grid, N)
+            T = Array(Ripple.computed_source_state(model.sources, model))[1, 1, :, :] .* host(spectral_cell_measures(grid))
+            σ = 2π .* f
+            κ = σ .^ 2 ./ g
+            @test abs(sum(T)) < 1e-12 * sum(abs, T)
+            @test abs(sum(σ .* T)) < 1e-12 * sum(abs, σ .* T)
+            @test abs(sum(κ .* cos.(φ') .* T)) < 0.03 * sum(abs, κ .* T)
+        end
+
+        # The absolute magnitude of the transfer, from the formula of WAVEWATCH III (w3snl1md) for a spectrum with
+        # action only at a central cell c and at a cell p that surrounds the outer wave of frequency (1 + λ) f_c.
+        # The term of the transfer at c proportional to N_c² N_p is the loss -2 C g⁻⁴ f¹¹ E_c² E₊ / (1 + λ)⁴,
+        # with E₊ = w_p E_p the interpolated variance density, converted to action density at c
+        ratio_grid = FrequencyDirectionGrid(arch; frequency=[0.05 * 1.1^(m - 1) for m in 1:30], φ=range(0, 2π, length=37)[1:36])
+        f = Array(ratio_grid.frequency)
+        f_faces = Array(ratio_grid.frequency_faces)
+        measures = host(spectral_cell_measures(ratio_grid))
+        Δφ = 2π / 36
+        c = (10, 1)
+        p = (12, 2)
+        variance_per_action(m, n) = 2π * f[m] * measures[m, n] / g / ((f_faces[m+1] - f_faces[m]) * Δφ)
+        frequency_weight = 1 - (1.25 * f[10] - f[12]) / (f[13] - f[12])
+        direction_weight = 1 - (quadruplet.direction_offset_plus - Δφ) / Δφ
+        w = frequency_weight * direction_weight
+
+        function central_transfer(Nc, Np)
+            N = zeros(1, 1, 30, 36)
+            N[1, 1, c...] = Nc
+            N[1, 1, p...] = Np
+            model = source_model(dia, ratio_grid, N)
+            return Array(Ripple.computed_source_state(model.sources, model))[1, 1, c...]
+        end
+
+        # Only the terms N_c² N_p and N_c N_p² contribute at c; isolate the first
+        cubic_coefficient = 2 * central_transfer(1, 1) - central_transfer(1, 2) / 2
+        expected = -2 * 2.78e7 / g^4 * f[10]^11 * variance_per_action(c...) * w * variance_per_action(p...) / 1.25^4
+        @test cubic_coefficient ≈ expected rtol=1e-10
+
+        # The gravitational acceleration of the quadruplet must match that of the spectral grid
+        lunar = DiscreteInteractionApproximation(SymmetricQuadruplet(gravitational_acceleration=1.62))
+        @test_throws ArgumentError SpectralWaveModel(column_grid(), ratio_grid; sources=lunar)
 
         @test_throws ArgumentError SpectralWaveModel(column_grid(), polar_grid(); sources=dia)
         linear = FrequencyDirectionGrid(arch; frequency=0.05:0.01:0.2, φ=range(0, 2π, length=13)[1:12])
@@ -356,7 +424,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
     @testset "PrecomputedSources" begin
         spectral_grid = frequency_grid(Nf=16, Nφ=12)
         wind_input = PressureCorrelationInput(wind=12)
-        dissipation = LocalSaturationDissipation()
+        dissipation = MeanSpectrumWhitecapping()
         nonlinear = DiscreteInteractionApproximation()
         sources = PrecomputedSources(; wind_input, dissipation, nonlinear)
         model = source_model(sources, spectral_grid, JONSWAPSpectrum(Hs=1, Tp=6); timestepper=:SemiImplicitEuler)

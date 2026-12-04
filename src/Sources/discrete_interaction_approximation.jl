@@ -90,6 +90,16 @@ end
 
 function source_state(s::DiscreteInteractionApproximation, grid, spectral_grid, FT)
     validate_dia_grid(spectral_grid)
+
+    # The grid maps frequency to wavenumber with κ = (2π f)² / g
+    f₁ = Array(spectral_grid.frequency)[1]
+    κ₁ = Array(spectral_grid.κ)[1]
+    grid_gravitational_acceleration = (2π * f₁)^2 / κ₁
+    isapprox(grid_gravitational_acceleration, s.method.gravitational_acceleration, rtol=sqrt(eps(FT))) ||
+        throw(ArgumentError("the gravitational acceleration of the DiscreteInteractionApproximation, " *
+                            "$(s.method.gravitational_acceleration), differs from that of the spectral grid, " *
+                            "$grid_gravitational_acceleration"))
+
     Nx, Ny, _ = size(grid)
     Nf, Nφ = coordinate_size(spectral_grid)
     return zeros(architecture(grid), FT, Nx, Ny, Nf, Nφ)
@@ -244,12 +254,12 @@ end
     end
 end
 
-const maximum_transfer_damping_rate = 1
-
+# Gains are production and losses are an implicit damping rate, which is not bounded so that
+# the transfer conserves action; `PrecomputedSources` bounds the net source with its `SourceLimiter`
 @inline function source_split(::DiscreteInteractionApproximation, transfer, fields, i, j, m, n)
     FT = eltype(fields.action)
     @inbounds T = transfer[i, j, m, n]
     @inbounds Nᵢⱼ = fields.action[i, j, m, n]
-    damping = min(-T / max(Nᵢⱼ, eps(FT)), convert(FT, maximum_transfer_damping_rate))
+    damping = -T / max(Nᵢⱼ, floatmin(FT))
     return ifelse(T >= 0, (T, zero(FT)), (zero(FT), damping))
 end

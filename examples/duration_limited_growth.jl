@@ -114,7 +114,7 @@ nothing #hide
 
 # ![](duration_limited_growth.png)
 #
-# The waves follow the empirical growth law for about a day, and reach the height of a fully developed
+# The waves follow the empirical growth law to within about 20% for the first day, and reach the height of a fully developed
 # sea after about two days. They then continue to grow slowly: the height is about 10% above that of
 # Pierson and Moskowitz after three days, and 15% above after a week.
 #
