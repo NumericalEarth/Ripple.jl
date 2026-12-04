@@ -48,8 +48,13 @@ function WaveCurrentCoupling(velocities, grid, spectral_grid, depth)
     table(values) = on_architecture(arch, convert(Array{FT}, values))
     # Directions that do not span the circle are bounded by faces through which there is no flux
     periodic_φ = φᶠ[end] - φᶠ[1] ≈ 2π
+    # WENO reconstruction in wavenumber uses the coordinate κ²/2, in which the cell measures are uniform
+    κ_weno = on_architecture_weno(arch, FT, weno_coefficients(Array(spectral_grid.κ_faces) .^ 2 ./ 2))
+    φ_weno = on_architecture_weno(arch, FT, weno_coefficients(φᶠ; periodic=periodic_φ))
+
     directions = (cosφᶜ = table(cos.(φᶜ)), sinφᶜ = table(sin.(φᶜ)),
-                  cosφᶠ = table(cos.(φᶠ)), sinφᶠ = table(sin.(φᶠ)), periodic_φ = periodic_φ)
+                  cosφᶠ = table(cos.(φᶠ)), sinφᶠ = table(sin.(φᶠ)), periodic_φ = periodic_φ,
+                  κ_weno = κ_weno, φ_weno = φ_weno)
 
     tables = coupling_tables(velocities, qtransform, spectral_grid, q_depth, FT)
 

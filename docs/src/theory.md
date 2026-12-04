@@ -263,8 +263,11 @@ One kernel computes the tendency of every cell ``(i, j, m, n)``, as the sum of
 2. *Refraction*, in the flux form above, when the model has `velocities` and `spectral_advection = WENO()`.
    Wave action at the faces of spectral cells is reconstructed with fifth-order WENO, and with first-order
    upwinding near the ends of the wavenumber coordinate, through which there is no flux.
-   The reconstruction assumes uniform spacing in index space, so it is formally fifth-order only for
-   uniformly-spaced ``\kappa``.
+   Cell averages are taken with respect to the measure ``\kappa \, \mathrm{d}\kappa = \mathrm{d}(\kappa^2/2)``,
+   so the reconstruction in wavenumber uses the coordinate ``\kappa^2 / 2``, which is non-uniform even for
+   uniformly-spaced ``\kappa``. The coefficients of the candidate stencils and the optimal weights are tabulated
+   for the spacing around each face [Shu1998](@citep), so that the reconstruction is fifth-order on any
+   smoothly-stretched grid, such as log-spaced wavenumbers or the wavenumbers of a `FrequencyDirectionGrid`.
 3. *Sources*: each source term returns a production and a damping rate, ``S = P - \lambda N``.
 
 Because transport and refraction are in flux form, they conserve the total action exactly.

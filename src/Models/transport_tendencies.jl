@@ -5,7 +5,7 @@
 #####
 ##### Physical transport uses Oceananigans' advective fluxes: each spectral bin is a tracer that is
 ##### advected by the velocity c = (cᵍ + k ⋅ ∂κU) k̂ + U, where cᵍ is the intrinsic group speed and U is
-##### the Doppler velocity. Spectral transport, or refraction, uses fifth-order WENO reconstruction.
+##### the Doppler velocity. Spectral transport, or refraction, uses fifth-order WENO reconstruction on the non-uniform spectral grid.
 ##### A positivity-preserving flux limiter keeps N ≥ 0 without breaking conservation.
 #####
 
@@ -69,53 +69,15 @@ end
 @inline Base.getindex(u::BinVelocity{2}, i, j, k) = (centered_velocity(u, i, j - u.dj) + centered_velocity(u, i, j)) / 2
 
 #####
-##### Fifth-order WENO reconstruction (Jiang and Shu, 1996) for spectral advection
+##### Reconstruction of wave action at the faces of spectral cells, with the WENO coefficients of spectral_weno.jl
 #####
-
-@inline function weno5_reconstruction(ψ₋₂, ψ₋₁, ψ₀, ψ₊₁, ψ₊₂)
-    FT = typeof(ψ₀)
-    ε = 10^4 * eps(FT)
-
-    p₀ = ( 2 * ψ₋₂ - 7 * ψ₋₁ + 11 * ψ₀) / 6
-    p₁ = (-ψ₋₁ + 5 * ψ₀ + 2 * ψ₊₁) / 6
-    p₂ = ( 2 * ψ₀ + 5 * ψ₊₁ - ψ₊₂) / 6
-
-    β₀ = 13 * (ψ₋₂ - 2 * ψ₋₁ + ψ₀)^2 / 12 + (ψ₋₂ - 4 * ψ₋₁ + 3 * ψ₀)^2 / 4
-    β₁ = 13 * (ψ₋₁ - 2 * ψ₀ + ψ₊₁)^2 / 12 + (ψ₋₁ - ψ₊₁)^2 / 4
-    β₂ = 13 * (ψ₀ - 2 * ψ₊₁ + ψ₊₂)^2 / 12 + (3 * ψ₀ - 4 * ψ₊₁ + ψ₊₂)^2 / 4
-
-    α₀ = 1 / (10 * (ε + β₀)^2)
-    α₁ = 6 / (10 * (ε + β₁)^2)
-    α₂ = 3 / (10 * (ε + β₂)^2)
-
-    return (α₀ * p₀ + α₁ * p₁ + α₂ * p₂) / (α₀ + α₁ + α₂)
-end
-
-"""
-    upwind_face_value(ψ₋₂, ψ₋₁, ψ₀, ψ₊₁, ψ₊₂, ψ₊₃, velocity, has_stencil)
-
-Return the upwind-biased reconstruction of `ψ` at the face between `ψ₀` and `ψ₊₁`: fifth-order WENO
-if `has_stencil`, and first-order upwind otherwise.
-"""
-@inline function upwind_face_value(ψ₋₂, ψ₋₁, ψ₀, ψ₊₁, ψ₊₂, ψ₊₃, velocity, has_stencil)
-    rightward = velocity >= 0
-
-    # The stencil is mirrored for leftward velocities
-    a = ifelse(rightward, ψ₋₂, ψ₊₃)
-    b = ifelse(rightward, ψ₋₁, ψ₊₂)
-    c = ifelse(rightward, ψ₀, ψ₊₁)
-    d = ifelse(rightward, ψ₊₁, ψ₀)
-    e = ifelse(rightward, ψ₊₂, ψ₋₁)
-
-    return ifelse(has_stencil, weno5_reconstruction(a, b, c, d, e), c)
-end
 
 @inline periodic_index(i, N) = mod1(i, N)
 @inline clamped_index(i, N) = ifelse(i < 1, 1, ifelse(i > N, N, i))
 
 # Wave action at the wavenumber face between the cells m and m+1. The stencil shrinks to first-order
 # upwind next to the ends of the bounded wavenumber coordinate.
-@inline function κ_face_action(N, i, j, m, n, velocity)
+@inline function κ_face_action(N, i, j, m, n, velocity, coefficients)
     Nκ = size(N, 4)
     has_stencil = (m - 2 >= 1) & (m + 3 <= Nκ)
     @inbounds return upwind_face_value(N[i, j, 1, clamped_index(m - 2, Nκ), n],
@@ -123,13 +85,14 @@ end
                                        N[i, j, 1, clamped_index(m, Nκ), n],
                                        N[i, j, 1, clamped_index(m + 1, Nκ), n],
                                        N[i, j, 1, clamped_index(m + 2, Nκ), n],
-                                       N[i, j, 1, clamped_index(m + 3, Nκ), n], velocity, has_stencil)
+                                       N[i, j, 1, clamped_index(m + 3, Nκ), n], velocity, has_stencil,
+                                       coefficients, m + 1)
 end
 
 @inline direction_index(n, Nφ, periodic) = ifelse(periodic, periodic_index(n, Nφ), clamped_index(n, Nφ))
 
 # Wave action at the direction face between the cells n and n+1
-@inline function φ_face_action(N, i, j, m, n, velocity, periodic)
+@inline function φ_face_action(N, i, j, m, n, velocity, periodic, coefficients)
     Nφ = size(N, 5)
     has_stencil = ifelse(periodic, Nφ >= 5, (n - 2 >= 1) & (n + 3 <= Nφ))
     @inbounds return upwind_face_value(N[i, j, 1, m, direction_index(n - 2, Nφ, periodic)],
@@ -137,7 +100,8 @@ end
                                        N[i, j, 1, m, direction_index(n, Nφ, periodic)],
                                        N[i, j, 1, m, direction_index(n + 1, Nφ, periodic)],
                                        N[i, j, 1, m, direction_index(n + 2, Nφ, periodic)],
-                                       N[i, j, 1, m, direction_index(n + 3, Nφ, periodic)], velocity, has_stencil)
+                                       N[i, j, 1, m, direction_index(n + 3, Nφ, periodic)], velocity, has_stencil,
+                                       coefficients, n + 1)
 end
 
 #####
@@ -194,13 +158,13 @@ end
 
     κκ̇⁺ = κ_face_flux_velocity(D, spectral_grid, i, j, m, cosφ, sinφ)
     κκ̇⁻ = κ_face_flux_velocity(D, spectral_grid, i, j, m - 1, cosφ, sinφ)
-    Fκ⁺ = κκ̇⁺ * κ_face_action(N, i, j, m, n, κκ̇⁺)
-    Fκ⁻ = κκ̇⁻ * κ_face_action(N, i, j, m - 1, n, κκ̇⁻)
+    Fκ⁺ = κκ̇⁺ * κ_face_action(N, i, j, m, n, κκ̇⁺, D.κ_weno)
+    Fκ⁻ = κκ̇⁻ * κ_face_action(N, i, j, m - 1, n, κκ̇⁻, D.κ_weno)
 
     φ̇⁺ = φ_face_velocity(D, i, j, m, n)
     φ̇⁻ = φ_face_velocity(D, i, j, m, n - 1)
-    Fφ⁺ = φ̇⁺ * φ_face_action(N, i, j, m, n, φ̇⁺, D.periodic_φ)
-    Fφ⁻ = φ̇⁻ * φ_face_action(N, i, j, m, n - 1, φ̇⁻, D.periodic_φ)
+    Fφ⁺ = φ̇⁺ * φ_face_action(N, i, j, m, n, φ̇⁺, D.periodic_φ, D.φ_weno)
+    Fφ⁻ = φ̇⁻ * φ_face_action(N, i, j, m, n - 1, φ̇⁻, D.periodic_φ, D.φ_weno)
 
     return Fκ⁻, Fκ⁺, Fφ⁻, Fφ⁺, 1 / half_Δκ², 1 / Δφ
 end
