@@ -21,6 +21,7 @@ examples = [
     "Growth of waves under a steady wind" => "duration_limited_growth",
     "The garden sprinkler effect" => "garden_sprinkler",
     "Waves under a translating hurricane" => "translating_hurricane",
+    "Inertial oscillations driven by growing waves" => "wind_driven_inertial_oscillation",
 ]
 
 for (title, name) in examples
