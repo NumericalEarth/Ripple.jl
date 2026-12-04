@@ -28,6 +28,9 @@ using Printf
 #
 # The ocean is 20 km wide, periodic, and 50 m deep, with vertical cells that are finest near the surface,
 # where the pseudomomentum is concentrated. The waves live on the same horizontal grid.
+# The wavenumber grid must contain the whole spectrum and resolve its peak: the ends of the
+# wavenumber grid carry no flux, so waves that are refracted through a truncated tail of the spectrum
+# would change the wave energy without exchanging it with the current.
 
 L = 20kilometers
 H = 50
@@ -40,8 +43,8 @@ ocean_grid = RectilinearGrid(; size=(Nx, Nx, Nz), halo=(3, 3, 3), x=(0, L), y=(0
 wave_grid = RectilinearGrid(size=(Nx, Nx), halo=(3, 3), x=(0, L), y=(0, L),
                             topology=(Periodic, Periodic, Flat))
 
-spectral_grid = PolarWaveVectorGrid(κ=range(0.03, 0.15, length=12),
-                                    φ=range(-π, π, length=25)[1:24])
+spectral_grid = PolarWaveVectorGrid(κ=range(0.02, 0.2, length=48),
+                                    φ=range(-π, π, length=37)[1:36])
 
 # ## The Lagrangian-mean flow
 #
@@ -63,7 +66,9 @@ set!(ocean, u=Field(-∂y(ψ)), v=Field(∂x(ψ)))
 
 # ## The waves
 #
-# The waves are swell with a significant wave height of 3 m and a peak period of 8 s, traveling in the ``+x`` direction.
+# The waves are narrow-banded swell with a significant wave height of 3 m and a period of 8 s, traveling in the
+# ``+x`` direction: their action is Gaussian in wavenumber, with a width of a fifth of the peak wavenumber,
+# and has a directional spread of about 20 degrees.
 # The ocean velocities are `PrescribedVelocities` for the waves, and the Q-transform uses the ocean grid.
 # We use centered advection in physical space, which is consistent with the centered differences
 # of the Doppler velocity that refract the waves.
@@ -72,7 +77,15 @@ u, v, w = ocean.velocities
 waves = SpectralWaveModel(wave_grid, spectral_grid; velocities=PrescribedVelocities(u, v),
                           horizontal_advection=Centered(), timestepper=:RK3)
 
-set!(waves, N=JONSWAPSpectrum(Hs=3, Tp=8, direction=0, spread=deg2rad(20)))
+κₚ = (2π / 8)^2 / waves.gravitational_acceleration
+swell(x, y, kx, ky) = exp(-(hypot(kx, ky) - κₚ)^2 / (2 * (κₚ / 5)^2) + 8 * (cos(atan(ky, kx)) - 1))
+set!(waves, N=swell)
+
+# We scale the action so that ``H_s = 4 \sqrt{E / g} = 3`` m, where ``E`` is the energy per unit area.
+
+Hs₀ = 3
+E = total_deep_water_energy(waves.action) / L^2
+set!(waves, N=interior(waves.action) .* (waves.gravitational_acceleration * Hs₀^2 / 16 / E))
 
 # ## Coupling
 #
@@ -147,7 +160,7 @@ ax = Axis(fig[1, 1], xlabel="Time (minutes)", ylabel="Energy change (m⁵ s⁻²
 lines!(ax, t, ΔEk, linewidth=3, label="Kinetic energy of the current")
 lines!(ax, t, ΔEw, linewidth=3, label="Energy of the waves")
 lines!(ax, t, ΔEk .+ ΔEw, linewidth=3, color=:black, label="Total")
-axislegend(ax, position=:rc)
+axislegend(ax, position=:rb)
 save("eddy_wave_interaction_energy.png", fig)
 
 @info @sprintf("Energy exchanged: %.3e, change in total energy: %.3e",

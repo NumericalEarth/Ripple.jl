@@ -240,15 +240,27 @@ the wave action before and after a wave step. The discretization has two exact d
   use the same Q cell integrals and the interpolation of ``\partial_t \boldsymbol{p}`` to velocity points is the adjoint of the
   interpolation of ``\boldsymbol{u}^L`` to cell centers (on uniform horizontal grids).
 
-What does *not* hold exactly is the matching change in wave energy, ``\iint \sigma \partial_t N = -\iint \boldsymbol{k} \cdot \boldsymbol{U} \partial_t N``,
-which in the continuum follows from ``\iint \Omega \{ \Omega, N \} = 0``. Discretely it requires the physical-space
-advection and the spectral refraction fluxes to satisfy a summation-by-parts identity that they do not satisfy.
-In the example "Two-way coupling of waves and an eddy" the coupled energy ``E`` is conserved to about 1--10 % of the energy
-exchanged between waves and eddy. The error is insensitive to the time step (Lie splitting of waves and current;
-``\Delta t = 15`` s and ``7.5`` s give the same drift), drops from 39 % to 8 % between 32² and 64² horizontal cells,
-but then saturates near 10 % at 128², and *grows* to 29 % when the spectral grid is refined from 12 × 24 to 24 × 48 cells.
-So the coupled scheme is consistent but its energy error is not yet shown to converge; the source of the
-spectral-space inconsistency is unresolved.
+The matching change in wave energy, ``\iint \sigma \partial_t N = -\iint \boldsymbol{k} \cdot \boldsymbol{U} \partial_t N``,
+follows in the continuum from ``\iint \Omega \{ \Omega, N \} = 0``. Discretely it holds to the order of the scheme:
+
+- with centered physical advection, the work of the group velocity on ``\boldsymbol{k} \cdot \boldsymbol{U}`` sums by parts
+  into exactly the centered gradients of ``\boldsymbol{U}`` that refract the waves, so the residual does not depend on
+  ``\Delta x`` or ``\Delta \phi``;
+- the remaining residual comes from the upwind (WENO) reconstruction of the refraction fluxes in ``\kappa``, and
+  converges at fourth order or better in ``\Delta \kappa`` for a smooth spectrum (tested in one tendency evaluation).
+
+Two conditions matter in practice. The wavenumber grid must resolve the spectral peak, since the residual is
+several times the exchange when ``\Delta \kappa`` is comparable to the width of the peak. And the wavenumber grid must
+*contain* the spectrum: its ends carry no flux, so wave action refracted towards a truncated tail piles up at the
+end and changes the wave energy without any exchange with the current, at a rate that does not converge with resolution.
+In a swell crossing an eddy (the setup of the example "Two-way coupling of waves and an eddy", run for 30 minutes),
+a smooth spectrum that lies inside ``0.02 ≤ \kappa ≤ 0.2`` rad m⁻¹ conserves the coupled energy to 7.3 % of the
+exchange with 32² cells, 24 × 24 spectral cells and ``\Delta t = 30`` s, and to 0.93 % when all four are refined by a factor of two.
+A JONSWAP spectrum with ``T_p = 8`` s truncated at ``\kappa = 0.15`` rad m⁻¹ conserves it only to 10--20 % however
+fine the grids. On ``0.02 ≤ \kappa ≤ 0.4`` rad m⁻¹ the error drops to 2--5 %, but it does not converge with ``\Delta x``,
+``\Delta t`` or ``\Delta \kappa``. Its source is not isolated. The likely causes are the truncated ``f^{-5}`` tail, where refraction
+rates grow like ``\kappa^2``, and the discontinuous peak width of the JONSWAP form. The splitting of the wave and current
+steps contributes a first-order error in ``\Delta t`` that is small, about 0.2 % of the exchange with ``\Delta t = 30`` s.
 
 `PseudomomentumVelocities` is a different, diagnostic closure, ``\boldsymbol{u}^L = \boldsymbol{p}``,
 in which waves Doppler-shift and refract themselves.

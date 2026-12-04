@@ -1,6 +1,7 @@
 using Oceananigans.AbstractOperations: KernelFunctionOperation
 using Oceananigans.BoundaryConditions: fill_halo_regions!
 using Random
+using Oceananigans.Architectures: on_architecture
 
 @testset "Craik-Leibovich forcing" begin
     # A manufactured pseudomomentum and velocity, and the analytic forcing ∂t p + (∇ × p) × u
@@ -102,17 +103,84 @@ using Random
         @test all(isfinite, host(Fu))
     end
 
+    @testset "Exchange of energy between waves and current in one tendency" begin
+        # With Ω = σ + k ⋅ U, transport and refraction conserve ∬∬ Ω N: the change in wave energy
+        # ∬∬ σ ∂t N balances the work ∬∬ k ⋅ U ∂t N done on the current, which equals ∫ uᴸ ⋅ ∂t p dV.
+        # Discretely, the balance holds to the order of the spectral reconstruction.
+        g, L, u₀, δ = 9.81, 10_000.0, 1.0, 10.0
+        a(κ) = u₀ * 2κ / (2κ + 1 / δ)
+        ∂κa(κ) = u₀ * (2 / δ) / (2κ + 1 / δ)^2
+        Uxf(x, y, κ) = a(κ) * sin(2π * x / L) * cos(2π * y / L)
+        Uyf(x, y, κ) = a(κ) * cos(2π * x / L) * (0.3 - sin(2π * y / L))
+        Nf(x, y, κ, φ) = exp(-(κ - 0.08)^2 / (2 * 0.015^2)) * (1 + cos(φ - 0.4) / 2)^2 *
+                         (1 + 0.3 * sin(2π * x / L + 0.3) * cos(2π * y / L))
+
+        function energy_rates(Nκ; Nx=8, Nφ=16, horizontal_advection=Centered(), spectral_advection=WENO())
+            grid = RectilinearGrid(arch; size=(Nx, Nx), halo=(3, 3), x=(0, L), y=(0, L), topology=(Periodic, Periodic, Flat))
+            κ_faces = range(0.01, 0.25, length=Nκ + 1)
+            κ = (κ_faces[1:end-1] .+ κ_faces[2:end]) ./ 2
+            spectral_grid = PolarWaveVectorGrid(arch; κ, φ=range(-π, π, length=Nφ + 1)[1:Nφ])
+            q_grid = RectilinearGrid(arch; size=(Nx, Nx, 4), halo=(3, 3, 3), x=(0, L), y=(0, L), z=(-400, 0),
+                                     topology=(Periodic, Periodic, Bounded))
+            model = SpectralWaveModel(grid, spectral_grid; horizontal_advection, spectral_advection,
+                                      velocities=PrescribedVelocities(CenterField(q_grid), CenterField(q_grid)))
+
+            # Prescribe the Doppler velocity and its κ-derivative directly
+            x = Array(xnodes(grid, Center()))
+            y = Array(ynodes(grid, Center()))
+            φ = Array(spectral_grid.φ)
+            coupling = model.coupling
+            indices = [(i, j, m) for i in 1:Nx, j in 1:Nx, m in 1:Nκ]
+            for (U, values) in ((coupling.Ux, [Uxf(x[i], y[j], κ[m]) for (i, j, m) in indices]),
+                                (coupling.Uy, [Uyf(x[i], y[j], κ[m]) for (i, j, m) in indices]),
+                                (coupling.∂κUx, [Uxf(x[i], y[j], κ[m]) * ∂κa(κ[m]) / a(κ[m]) for (i, j, m) in indices]),
+                                (coupling.∂κUy, [Uyf(x[i], y[j], κ[m]) * ∂κa(κ[m]) / a(κ[m]) for (i, j, m) in indices]))
+                copyto!(Ripple.horizontal_interior(U, grid), on_architecture(arch, values))
+            end
+            Ripple.finalize_doppler_velocity!(coupling, grid)
+
+            set!(model.action, [Nf(x[i], y[j], κ[m], φ[n]) for i in 1:Nx, j in 1:Nx, m in 1:Nκ, n in 1:Nφ])
+            compute_tendencies!(model)
+            G = reshape(host(model.tendencies), Nx, Nx, Nκ, Nφ)
+            μ = host(spectral_cell_measures(spectral_grid))
+            A = (L / Nx)^2
+
+            σ_rate = sum(μ[m, n] * A * G[i, j, m, n] * sqrt(g * κ[m]) for i in 1:Nx, j in 1:Nx, m in 1:Nκ, n in 1:Nφ)
+            work = sum(μ[m, n] * A * G[i, j, m, n] * κ[m] * (cos(φ[n]) * Uxf(x[i], y[j], κ[m]) + sin(φ[n]) * Uyf(x[i], y[j], κ[m]))
+                       for i in 1:Nx, j in 1:Nx, m in 1:Nκ, n in 1:Nφ)
+            return σ_rate, work
+        end
+
+        # Physical transport alone changes only the Doppler part of Ω ⋅ N, because σ is uniform in space
+        σ_rate, work = energy_rates(48; spectral_advection=nothing)
+        @test abs(σ_rate) < 1e-12 * abs(work)
+
+        residuals = map((24, 48, 96)) do Nκ
+            σ_rate, work = energy_rates(Nκ)
+            abs(σ_rate + work) / abs(work)
+        end
+        @info "Relative residual of the energy exchange for Nκ = 24, 48, 96" residuals
+        @test residuals[2] < residuals[1] / 10 # fourth order or better in Δκ
+        @test residuals[3] < residuals[2] / 10
+        @test residuals[3] < 0.02
+    end
+
     @testset "Energy conservation by waves coupled to an eddy" begin
         # Swell crosses a barotropic Gaussian eddy, with Doppler refraction and Craik-Leibovich feedback.
         # E = ∫ |uᴸ|²/2 dV + ∬∬ σ N d²k d²x is conserved up to the discretization error of the coupling.
-        function coupled_eddy(Nx, Δt; stop_time=20minutes, feedback=true)
+        # The spectrum is smooth and lies inside the wavenumber grid: refraction through the ends of a
+        # truncated spectrum, which carry no flux, breaks the energy balance at a rate that does not converge.
+        κₚ = (2π / 8)^2 / 9.81
+        smooth_spectrum(x, y, kx, ky) = exp(-(hypot(kx, ky) - κₚ)^2 / (2 * (κₚ / 5)^2) + 8 * (cos(atan(ky, kx)) - 1))
+
+        function coupled_eddy(Nx, Δt, Nκ; stop_time=20minutes, feedback=true, Nφ=24)
             L, H, Nz = 20kilometers, 50, 8
             z = [-H * (1 - k / Nz)^2 for k in 0:Nz]
             ocean_grid = RectilinearGrid(arch; size=(Nx, Nx, Nz), halo=(3, 3, 3), x=(0, L), y=(0, L), z,
                                          topology=(Periodic, Periodic, Bounded))
             wave_grid = RectilinearGrid(arch; size=(Nx, Nx), halo=(3, 3), x=(0, L), y=(0, L),
                                         topology=(Periodic, Periodic, Flat))
-            spectral_grid = PolarWaveVectorGrid(arch; κ=range(0.03, 0.15, length=12), φ=range(-π, π, length=25)[1:24])
+            spectral_grid = PolarWaveVectorGrid(arch; κ=range(0.02, 0.2, length=Nκ), φ=range(-π, π, length=Nφ+1)[1:Nφ])
 
             forcing = CraikLeibovichForcing(ocean_grid)
             ocean = NonhydrostaticModel(ocean_grid; advection=Centered(), forcing=momentum_forcing(forcing))
@@ -124,7 +192,7 @@ using Random
             u, v, w = ocean.velocities
             waves = SpectralWaveModel(wave_grid, spectral_grid; velocities=PrescribedVelocities(u, v),
                                       horizontal_advection=Centered(), timestepper=:RK3)
-            set!(waves, N=JONSWAPSpectrum(Hs=2, Tp=8, direction=0, spread=deg2rad(20)))
+            set!(waves, N=smooth_spectrum)
 
             N⁻ = deepcopy(waves.action)
             KE = Field(Integral((u^2 + v^2 + w^2) / 2))
@@ -141,18 +209,18 @@ using Random
             return (; ΔEk = Ek - Ek₀, ΔEw = Ew - Ew₀, ocean)
         end
 
-        uncoupled = coupled_eddy(32, 30; feedback=false)
-        coarse = coupled_eddy(32, 30)
-        fine = coupled_eddy(64, 15)
+        uncoupled = coupled_eddy(32, 30, 24; feedback=false)
+        coarse = coupled_eddy(32, 30, 24)
+        fine = coupled_eddy(32, 30, 48)
         drift(r) = abs(r.ΔEk + r.ΔEw) / abs(r.ΔEw)
         @info "Relative energy drift of the coupled eddy" uncoupled=drift(uncoupled) coarse=drift(coarse) fine=drift(fine)
 
         # Without feedback, the current does not respond to the change in wave energy
         @test drift(uncoupled) > 0.99
-        # With feedback, the current loses the energy that the waves gain
-        # The drift does not yet converge to zero with resolution: see "Limitations" in the theory
-        @test drift(coarse) < 0.05
-        @test drift(fine) < 0.05
+        # With feedback, the current loses the energy that the waves gain, and the drift
+        # converges with the resolution of the spectrum
+        @test drift(fine) < drift(coarse) / 3
+        @test drift(fine) < 0.03
         @test all(isfinite, host(fine.ocean.velocities.w))
     end
 end
