@@ -10,6 +10,7 @@ include("setup.jl")
     include("test_time_stepping.jl")
     include("test_transport.jl")
     include("test_wave_current_coupling.jl")
+    include("test_craik_leibovich_forcing.jl")
     include("test_simulation.jl")
     include("test_quality.jl")
 end

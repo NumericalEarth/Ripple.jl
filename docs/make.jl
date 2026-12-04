@@ -22,6 +22,7 @@ examples = [
     "The garden sprinkler effect" => "garden_sprinkler",
     "Waves under a translating hurricane" => "translating_hurricane",
     "Inertial oscillations driven by growing waves" => "wind_driven_inertial_oscillation",
+    "Two-way coupling of waves and an eddy" => "eddy_wave_interaction",
 ]
 
 for (title, name) in examples

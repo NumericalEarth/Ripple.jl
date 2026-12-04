@@ -38,6 +38,7 @@ export
     compute_doppler_velocity!, compute_doppler_velocity_derivative!,
     compute_pseudomomentum_cell_integrals!, compute_pseudomomentum_cell_averages!,
     compute_pseudomomentum_tendency!, pseudomomentum_fields,
+    CraikLeibovichForcing, momentum_forcing, compute_craik_leibovich_forcing!,
 
     # Source terms
     SourceTermSet, PrecomputedSources, source_tendency, source_split, implicit_source_rate,
@@ -69,7 +70,9 @@ using Oceananigans.Grids: Grids, AbstractGrid, RectilinearGrid, Center, Face, Pe
                           xnode, ynode, znodes, minimum_xspacing, minimum_yspacing,
                           column_depthᶜᶜᵃ
 using Oceananigans.OutputWriters: OutputWriters
-using Oceananigans.Operators: Δxᶜᶜᶜ, Δyᶜᶜᶜ, Δxᶠᶜᶜ, Δyᶜᶠᶜ
+using Oceananigans.Forcings: Forcing
+using Oceananigans.Operators: Δxᶜᶜᶜ, Δyᶜᶜᶜ, Δxᶠᶜᶜ, Δyᶜᶠᶜ, Azᶠᶠᶜ, Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ, Vᶠᶠᶜ, Vᶠᶜᶠ, Vᶜᶠᶠ,
+                              δxᶠᵃᵃ, δyᵃᶠᵃ, ∂zᶠᶜᶠ, ∂zᶜᶠᶠ, ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ
 using Oceananigans.TimeSteppers: TimeSteppers, Clock, tick!
 using Oceananigans.Utils: launch!, prettytime
 

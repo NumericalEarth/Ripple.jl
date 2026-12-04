@@ -213,13 +213,42 @@ an Oceananigans `HydrostaticFreeSurfaceModel` or `NonhydrostaticModel` whose vel
 | ``\iint \sigma N d^2\boldsymbol{k}`` | [`deep_water_energy_density`](@ref), [`total_deep_water_energy`](@ref) |
 
 `compute_pseudomomentum_tendency!` evaluates ``(\boldsymbol{p}^{+} - \boldsymbol{p}^{-}) / \Delta t`` on the cells of the
-current model's grid, which can be passed to that model as a forcing `Field`. The vortex force
-``-(\nabla \times \boldsymbol{p}) \times \boldsymbol{u}^L`` and the ``p_j \partial_i u^L_j`` term are not yet
-assembled by Ripple, so complete two-way coupling is currently available for horizontally uniform flows,
-for which they vanish. For such a flow under rotation the momentum equation reduces to
-``\partial_t \boldsymbol{u}^L + f \hat{\boldsymbol{z}} \times \boldsymbol{u}^L = \partial_t \boldsymbol{p}``,
+current model's grid. For a horizontally uniform flow it is the only wave forcing, and under rotation the
+momentum equation reduces to ``\partial_t \boldsymbol{u}^L + f \hat{\boldsymbol{z}} \times \boldsymbol{u}^L = \partial_t \boldsymbol{p}``,
 the inertial oscillation of [Hasselmann1970](@citet) that is the subject of the example
 "Inertial oscillations driven by growing waves".
+
+For horizontally varying flows, [`CraikLeibovichForcing`](@ref) supplies the complete wave forcing.
+With the identity ``(\nabla \times \boldsymbol{u}^L) \times \boldsymbol{u}^L = (\boldsymbol{u}^L \cdot \nabla) \boldsymbol{u}^L - \nabla |\boldsymbol{u}^L|^2 / 2``,
+the Craik-Leibovich equation becomes
+
+```math
+\partial_t \boldsymbol{u}^L + (\boldsymbol{u}^L \cdot \nabla) \boldsymbol{u}^L + \boldsymbol{f} \times \boldsymbol{u}^L + \nabla \pi'
+= \partial_t \boldsymbol{p} + (\nabla \times \boldsymbol{p}) \times \boldsymbol{u}^L ,
+```
+
+which is the momentum equation of an Oceananigans `NonhydrostaticModel` (rigid lid, incompressible) whose velocities
+are ``\boldsymbol{u}^L``, with the forcing [`momentum_forcing`](@ref) on the right. The ``p_j \partial_i u^L_j`` term of the
+flux form is absorbed into the vortex force and the pressure ``\pi'``. [`compute_craik_leibovich_forcing!`](@ref)
+evaluates ``\partial_t \boldsymbol{p}`` and the mid-step pseudomomentum ``(\boldsymbol{p}^{+} + \boldsymbol{p}^{-}) / 2`` from
+the wave action before and after a wave step. The discretization has two exact discrete properties, which are tested:
+
+- the vortex force does no work: each of its terms is a product of a component of ``\nabla \times \boldsymbol{p}`` and a
+  velocity interpolated to the same cell edge, weighted by volume, like an energy-conserving Coriolis scheme;
+- the work ``\sum \boldsymbol{u}^L \cdot \partial_t \boldsymbol{p} \, \Delta V`` done on the current equals
+  ``\sum \boldsymbol{k} \cdot \boldsymbol{U} \, \partial_t N`` on the wave grid, because ``\boldsymbol{p}`` and ``\boldsymbol{U}``
+  use the same Q cell integrals and the interpolation of ``\partial_t \boldsymbol{p}`` to velocity points is the adjoint of the
+  interpolation of ``\boldsymbol{u}^L`` to cell centers (on uniform horizontal grids).
+
+What does *not* hold exactly is the matching change in wave energy, ``\iint \sigma \partial_t N = -\iint \boldsymbol{k} \cdot \boldsymbol{U} \partial_t N``,
+which in the continuum follows from ``\iint \Omega \{ \Omega, N \} = 0``. Discretely it requires the physical-space
+advection and the spectral refraction fluxes to satisfy a summation-by-parts identity that they do not satisfy.
+In the example "Two-way coupling of waves and an eddy" the coupled energy ``E`` is conserved to about 1--10 % of the energy
+exchanged between waves and eddy. The error is insensitive to the time step (Lie splitting of waves and current;
+``\Delta t = 15`` s and ``7.5`` s give the same drift), drops from 39 % to 8 % between 32² and 64² horizontal cells,
+but then saturates near 10 % at 128², and *grows* to 29 % when the spectral grid is refined from 12 × 24 to 24 × 48 cells.
+So the coupled scheme is consistent but its energy error is not yet shown to converge; the source of the
+spectral-space inconsistency is unresolved.
 
 `PseudomomentumVelocities` is a different, diagnostic closure, ``\boldsymbol{u}^L = \boldsymbol{p}``,
 in which waves Doppler-shift and refract themselves.
