@@ -33,7 +33,8 @@ Return the components of the group velocity in water of `depth` at the center of
 function finite_depth_group_velocity(grid, m, n, depth, g)
     kx, ky = k_components(grid, m, n)
     κ = hypot(kx, ky)
-    iszero(κ) && return zero(κ), zero(κ)
+    # Waves do not propagate at zero wavenumber or on land, where the depth is zero
+    (iszero(κ) || iszero(depth)) && return zero(κ), zero(κ)
     μ = κ * depth
     phase_speed = sqrt(g * tanh(μ) / κ)
     cᵍ = (1 + 2μ / sinh(2μ)) / 2 * phase_speed

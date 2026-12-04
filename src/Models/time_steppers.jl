@@ -1,13 +1,19 @@
 #####
-##### Time steppers for the wave action. Every stage clips the wave action to be nonnegative.
+##### Time steppers for the wave action.
+#####
+##### The forward Euler, semi-implicit Euler, and SSP-RK3 time steppers limit the fluxes and sinks of wave action
+##### so that the wave action stays nonnegative and transport conserves wave action exactly.
+##### Adams-Bashforth is not a convex combination of forward Euler steps, so it is not positivity-preserving.
 #####
 
 """
-    ForwardEulerTimeStepper()
+    ForwardEulerTimeStepper
 
-First-order explicit time stepper, ``N^{n+1} = N^n + Δt G^n``.
+First-order explicit time stepper, ``N^{n+1} = N^n + Δt G^n``, which is positivity-preserving.
 """
-struct ForwardEulerTimeStepper end
+struct ForwardEulerTimeStepper{F}
+    limiter :: F
+end
 
 """
     SemiImplicitEulerTimeStepper
@@ -21,6 +27,7 @@ N^{n+1} = \\frac{N^n + Δt (T^n + P^n)}{1 + Δt λ^n} .
 """
 struct SemiImplicitEulerTimeStepper{F}
     damping_rate :: F
+    limiter :: F
 end
 
 """
@@ -37,10 +44,12 @@ end
 """
     SSPRungeKutta3TimeStepper
 
-Third-order strong-stability-preserving Runge-Kutta time stepper of Shu and Osher (1988).
+Third-order strong-stability-preserving Runge-Kutta time stepper of Shu and Osher (1988),
+which is positivity-preserving.
 """
 struct SSPRungeKutta3TimeStepper{F}
     initial_action :: F
+    limiter :: F
 end
 
 """
@@ -49,10 +58,10 @@ end
 Return the time stepper called `name`: one of `:ForwardEuler`, `:SemiImplicitEuler`, `:AB2`, or `:RK3`.
 """
 TimeStepper(name::Symbol, action) = TimeStepper(Val(name), action)
-TimeStepper(::Val{:ForwardEuler}, action) = ForwardEulerTimeStepper()
-TimeStepper(::Val{:SemiImplicitEuler}, action) = SemiImplicitEulerTimeStepper(similar(action))
+TimeStepper(::Val{:ForwardEuler}, action) = ForwardEulerTimeStepper(similar(action))
+TimeStepper(::Val{:SemiImplicitEuler}, action) = SemiImplicitEulerTimeStepper(similar(action), similar(action))
 TimeStepper(::Val{:AB2}, action) = AdamsBashforth2TimeStepper(similar(action), false)
-TimeStepper(::Val{:RK3}, action) = SSPRungeKutta3TimeStepper(similar(action))
+TimeStepper(::Val{:RK3}, action) = SSPRungeKutta3TimeStepper(similar(action), similar(action))
 
 TimeStepper(::Val{name}, action) where name =
     throw(ArgumentError("timestepper must be :ForwardEuler, :SemiImplicitEuler, :AB2, or :RK3, but got :$name"))
@@ -73,31 +82,22 @@ Base.summary(ts::Union{ForwardEulerTimeStepper, SemiImplicitEulerTimeStepper,
 
 @kernel function _euler_step!(N, G, Δt)
     i, j, m, n = @index(Global, NTuple)
-    @inbounds N[i, j, 1, m, n] = max(0, N[i, j, 1, m, n] + Δt * G[i, j, 1, m, n])
+    @inbounds N[i, j, 1, m, n] += Δt * G[i, j, 1, m, n]
 end
 
 @kernel function _adams_bashforth2_step!(N, G, G⁻, Δt)
     i, j, m, n = @index(Global, NTuple)
-    @inbounds begin
-        tendency = 3 * G[i, j, 1, m, n] / 2 - G⁻[i, j, 1, m, n] / 2
-        N[i, j, 1, m, n] = max(0, N[i, j, 1, m, n] + Δt * tendency)
-    end
+    @inbounds N[i, j, 1, m, n] += Δt * (3 * G[i, j, 1, m, n] / 2 - G⁻[i, j, 1, m, n] / 2)
 end
 
 # One stage of SSP-RK3: an Euler step followed by a convex combination with the initial action N⁰
 @kernel function _ssp_runge_kutta3_stage!(N, N⁰, G, Δt, α, β)
     i, j, m, n = @index(Global, NTuple)
-    @inbounds begin
-        euler = max(0, N[i, j, 1, m, n] + Δt * G[i, j, 1, m, n])
-        N[i, j, 1, m, n] = max(0, α * N⁰[i, j, 1, m, n] + β * euler)
-    end
+    @inbounds N[i, j, 1, m, n] = α * N⁰[i, j, 1, m, n] + β * (N[i, j, 1, m, n] + Δt * G[i, j, 1, m, n])
 end
 
+# The tendency G excludes the damping λ N, which is treated implicitly
 @kernel function _semi_implicit_euler_step!(N, G, λ, Δt)
     i, j, m, n = @index(Global, NTuple)
-    @inbounds begin
-        λᵢⱼ = λ[i, j, 1, m, n]
-        explicit_tendency = G[i, j, 1, m, n] + λᵢⱼ * N[i, j, 1, m, n]
-        N[i, j, 1, m, n] = max(0, (N[i, j, 1, m, n] + Δt * explicit_tendency) / (1 + Δt * λᵢⱼ))
-    end
+    @inbounds N[i, j, 1, m, n] = (N[i, j, 1, m, n] + Δt * G[i, j, 1, m, n]) / (1 + Δt * λ[i, j, 1, m, n])
 end

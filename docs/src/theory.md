@@ -67,7 +67,7 @@ H_s = 4 \sqrt{\frac{1}{g} \int \sigma N \, d^2\boldsymbol{k}} ,
 
 and so that the pseudomomentum ``\boldsymbol{p}`` defined below is the Stokes drift
 of the wave field in the limit of weak currents. Diagnostics, initial conditions, and the
-source terms `PressureCorrelationInput`, `LocalSaturationDissipation`,
+source terms `PressureCorrelationInput`,
 `MeanSpectrumWhitecapping`, `DepthLimitedBreaking`, and
 `DiscreteInteractionApproximation` all use this convention.
 
@@ -90,8 +90,8 @@ ray theory is
 where ``\boldsymbol{U}`` is the vertically projected Lagrangian-mean velocity.
 This is the Doppler-shifted action transport used in the consistent
 wave-current model of [VannesteYoung2026](@citet). Ripple's `InfiniteDepth()`
-selects the deep-water dispersion relation even when velocities are supplied on
-a finite-depth Q grid.
+selects the deep-water dispersion relation, and cannot be combined with `velocities`,
+whose Q-transform requires a finite depth.
 
 In finite depth, the intrinsic group velocity magnitude is
 
@@ -153,6 +153,76 @@ In code, the spectral integral is a finite-volume sum over the model's spectral
 cells. `PrescribedVelocities` supplies `uᴸ` externally; `PseudomomentumVelocities`
 uses the model action to refresh a self-coupled pseudomomentum velocity before
 each tendency evaluation.
+
+## Coupling To The Lagrangian-Mean Flow
+
+In the consistent wave-current model (CWCM) of [VannesteYoung2026](@citet), wave action
+``N`` (written ``\mathcal{N}`` by Vanneste and Young) obeys the action balance above with
+``\Omega = \sigma + \boldsymbol{k} \cdot \boldsymbol{U}`` (their ``\boldsymbol{\mathcal{U}}``),
+and the Lagrangian-mean velocity ``\boldsymbol{u}^L`` obeys the Craik-Leibovich equations
+[CraikLeibovich1976](@citep),
+
+```math
+\partial_t (\boldsymbol{u}^L - \boldsymbol{p})
++ \left[ \boldsymbol{f} + \nabla \times (\boldsymbol{u}^L - \boldsymbol{p}) \right] \times \boldsymbol{u}^L
++ \nabla \pi = \boldsymbol{u}^{\circ} ,
+\qquad
+\nabla \cdot \boldsymbol{u}^L = 0 ,
+```
+
+with a rigid lid, ``w^L = 0`` at ``z = 0``, and no normal flow through the bottom ``z = -d``.
+Here ``\pi`` is a modified pressure, ``\boldsymbol{u}^{\circ}`` is a forcing of the mean flow,
+and Vanneste and Young write the pseudomomentum ``\boldsymbol{p}`` in sans-serif. The waves force the flow
+through the time derivative of the pseudomomentum and through the vortex force
+``-(\nabla \times \boldsymbol{p}) \times \boldsymbol{u}^L``. Equivalently, in a form that exposes
+the momentum flux,
+
+```math
+\partial_t u^L_i - \partial_t p_i - p_j \partial_i u^L_j
++ \partial_j (u^L_i u^L_j - p_i u^L_j)
++ (\boldsymbol{f} \times \boldsymbol{u}^L)_i + \partial_i \tilde{\pi} = u^{\circ}_i ,
+\qquad
+\tilde{\pi} = \pi + \boldsymbol{p} \cdot \boldsymbol{u}^L - \tfrac{1}{2} |\boldsymbol{u}^L|^2 .
+```
+
+Without forcing (``N^{\circ} = 0`` and ``\boldsymbol{u}^{\circ} = 0``), the coupled system conserves the energy
+
+```math
+E = \int \left( \int_{-d}^{0} \tfrac{1}{2} |\boldsymbol{u}^L|^2 \, dz
++ \iint \sigma N \, d^2\boldsymbol{k} \right) d^2\boldsymbol{x} ,
+```
+
+the sum of the mean-flow kinetic energy and the intrinsic wave energy (eq. 34 of [VannesteYoung2026](@citet)).
+The two parts exchange energy through ``\int \boldsymbol{u}^L \cdot \partial_t \boldsymbol{p} \, dz``,
+and forcing of the action, ``N^{\circ}``, supplies energy at the rate ``\iint \Omega N^{\circ} d^2\boldsymbol{k}``,
+which includes the Doppler contribution ``\iint \boldsymbol{k} \cdot \boldsymbol{U} N^{\circ} d^2\boldsymbol{k}``.
+The Eulerian-mean velocity is ``\boldsymbol{u}^E = \boldsymbol{u}^L - \boldsymbol{p}``,
+so ``\boldsymbol{p}`` plays the role of the Stokes drift.
+
+### Mapping onto Ripple
+
+Ripple solves the wave half of the CWCM. The current half is solved by another model, for example
+an Oceananigans `HydrostaticFreeSurfaceModel` or `NonhydrostaticModel` whose velocities are ``\boldsymbol{u}^L``:
+
+| CWCM | Ripple |
+|:-----|:-------|
+| ``N``, ``\partial_t N`` | `model.action`, `time_step!(model, Δt)` |
+| ``\boldsymbol{U} = \int Q \boldsymbol{u}^L dz`` | `PrescribedVelocities(u, v)`, refreshed by `update_coupling!(model)` |
+| ``\boldsymbol{p} = \iint Q \boldsymbol{k} N d^2\boldsymbol{k}`` | [`pseudomomentum_fields`](@ref) |
+| ``\partial_t \boldsymbol{p}`` | [`compute_pseudomomentum_tendency!`](@ref) from ``N`` before and after a step |
+| ``\iint \sigma N d^2\boldsymbol{k}`` | [`deep_water_energy_density`](@ref), [`total_deep_water_energy`](@ref) |
+
+`compute_pseudomomentum_tendency!` evaluates ``(\boldsymbol{p}^{+} - \boldsymbol{p}^{-}) / \Delta t`` on the cells of the
+current model's grid, which can be passed to that model as a forcing `Field`. The vortex force
+``-(\nabla \times \boldsymbol{p}) \times \boldsymbol{u}^L`` and the ``p_j \partial_i u^L_j`` term are not yet
+assembled by Ripple, so complete two-way coupling is currently available for horizontally uniform flows,
+for which they vanish. For such a flow under rotation the momentum equation reduces to
+``\partial_t \boldsymbol{u}^L + f \hat{\boldsymbol{z}} \times \boldsymbol{u}^L = \partial_t \boldsymbol{p}``,
+the inertial oscillation of [Hasselmann1970](@citet) that is the subject of the example
+"Inertial oscillations driven by growing waves".
+
+`PseudomomentumVelocities` is a different, diagnostic closure, ``\boldsymbol{u}^L = \boldsymbol{p}``,
+in which waves Doppler-shift and refract themselves.
 
 ## Refraction
 
@@ -221,9 +291,44 @@ In polar coordinates the conservative form of spectral transport is
 + \frac{\partial}{\partial \phi} \left ( \dot{\phi} N \right ) .
 ```
 
-The full continuum equation also includes refraction by bathymetry through
-``\nabla_{\boldsymbol{x}}\sigma(\kappa, d)``. Ripple uses `depth` for the group velocity and the
-Q-transform, but does not yet include refraction by bathymetry.
+### Refraction and shoaling by bathymetry
+
+Over variable depth ``d(x, y)``, the intrinsic frequency ``\sigma(\kappa, d)`` varies in space,
+and ``\dot{\boldsymbol{k}} = -\nabla_{\boldsymbol{x}} \Omega`` gains the contribution
+
+```math
+\dot{\boldsymbol{k}}_d = -\frac{\partial \sigma}{\partial d} \nabla_{\boldsymbol{x}} d ,
+\qquad
+\frac{\partial \sigma}{\partial d} = \frac{g \kappa^2}{2 \sigma \cosh^2(\kappa d)} = \frac{\kappa \sigma}{\sinh(2 \kappa d)} .
+```
+
+In polar coordinates,
+
+```math
+\dot{\kappa}_d = -\frac{\partial \sigma}{\partial d} \, \boldsymbol{e}_{\kappa} \cdot \nabla_{\boldsymbol{x}} d ,
+\qquad
+\dot{\phi}_d = -\frac{1}{\kappa} \frac{\partial \sigma}{\partial d} \, \boldsymbol{e}_{\phi} \cdot \nabla_{\boldsymbol{x}} d ,
+```
+
+which are added to the current-gradient velocities above. As waves enter shallower water,
+``\dot{\kappa}_d > 0`` and the wavenumber increases at fixed absolute frequency;
+``\dot{\phi}_d`` turns rays towards the depth gradient, so that crests align with depth contours.
+Over straight, parallel depth contours the component of ``\boldsymbol{k}`` along the contours is
+conserved, which is Snell's law, ``\kappa \sin\phi = \text{constant}``. In a steady state the action
+flux ``\int c_g N \, d^2 k`` across the contours is conserved, so that the energy of a narrow-banded
+swell of fixed frequency varies as ``E \propto 1 / c_g`` and the significant wave height shoals as
+``H_s \propto \sqrt{c_{g0} / c_g}``.
+
+The depth gradient is computed once, by centered differences of `depth` at cell centers,
+and ``\partial \sigma / \partial d`` is evaluated exactly at the faces of spectral cells.
+The same depth determines the dispersion relation, the group velocity, the refraction by bathymetry,
+and the Q-transform of the `velocities`. By default it is the depth of the model `grid`,
+or of the grid of the `velocities` when the model grid is `Flat` in the vertical;
+`depth` may also be an `ImmersedBoundaryGrid` whose bottom defines the bathymetry.
+Columns of zero depth, such as the dry columns of an immersed bottom that rises above the surface,
+are land: they hold no wave action, and the velocity on faces between land and water is zero, so that
+no action flows through the coast. Because the Q-transform needs a finite depth, `InfiniteDepth()`
+cannot be combined with `velocities`.
 
 ## Source Terms
 
@@ -258,30 +363,49 @@ One kernel computes the tendency of every cell ``(i, j, m, n)``, as the sum of
 1. *Transport in physical space*, ``-\nabla_{\boldsymbol{x}} \cdot (\dot{\boldsymbol{x}} N)``, in flux form with the
    Oceananigans advection scheme `horizontal_advection`. Each spectral cell is advected like a tracer
    with the velocity ``\dot{\boldsymbol{x}}`` interpolated to cell faces. Any Oceananigans scheme and any
-   horizontal topology may be used; halos of bounded directions have zero gradient, so that waves
-   leave through boundaries.
-2. *Refraction*, in the flux form above, when the model has `velocities` and `spectral_advection = WENO()`.
+   horizontal topology may be used. Boundaries of `Bounded` directions are open: the flux through them
+   is upwind, so that waves leave with their interior action and enter with the `boundary_action`
+   of the model (zero by default). No action flows into or out of land, where the depth is zero.
+2. *Refraction*, in the flux form above, by current gradients when the model has `velocities`, and by
+   depth gradients when `depth` varies horizontally, if `spectral_advection = WENO()`.
    Wave action at the faces of spectral cells is reconstructed with fifth-order WENO, and with first-order
    upwinding near the ends of the wavenumber coordinate, through which there is no flux.
-   The reconstruction assumes uniform spacing in index space, so it is formally fifth-order only for
-   uniformly-spaced ``\kappa``.
+   Cell averages are taken with respect to the measure ``\kappa \, \mathrm{d}\kappa = \mathrm{d}(\kappa^2/2)``,
+   so the reconstruction in wavenumber uses the coordinate ``\kappa^2 / 2``, which is non-uniform even for
+   uniformly-spaced ``\kappa``. The coefficients of the candidate stencils and the optimal weights are tabulated
+   for the spacing around each face [Shu1998](@citep), so that the reconstruction is fifth-order on any
+   smoothly-stretched grid, such as log-spaced wavenumbers or the wavenumbers of a `FrequencyDirectionGrid`.
 3. *Sources*: each source term returns a production and a damping rate, ``S = P - \lambda N``.
 
 Because transport and refraction are in flux form, they conserve the total action exactly.
+The tendency kernel is therefore written in terms of face fluxes, which are also used by the positivity limiter.
 
 ### Time stepping
 
 `time_step!(model, Δt)` advances the wave action with `:ForwardEuler`, `:AB2` (second-order Adams-Bashforth),
 `:RK3` (the third-order strong-stability-preserving Runge-Kutta scheme of Shu and Osher), or
 `:SemiImplicitEuler`, which treats the damping rate ``\lambda`` of the sources implicitly.
-Every stage clips the wave action to be nonnegative, which does not conserve action
-where the advection scheme undershoots. The clock advances once per time step, so time-dependent
-sources are evaluated at the beginning of the step.
+The clock advances through the stage times, so that time-dependent sources are evaluated at
+``t^n`` for the Euler and Adams-Bashforth steppers and at ``t^n``, ``t^n + Δt``, and ``t^n + Δt/2``
+for the three stages of `:RK3`.
+
+### Positivity
+
+High-order reconstructions undershoot near sharp gradients, and explicit sinks overshoot when ``Δt λ > 1``,
+both of which can make the wave action negative. `:ForwardEuler`, `:SemiImplicitEuler`, and `:RK3`
+limit the fluxes and sinks so that the wave action stays nonnegative while transport conserves action exactly.
+A first kernel computes the rate ``Q`` at which each cell loses action through the faces that it drains and its
+sink, and the fraction ``r = \min(1, N / Δt Q)`` of the outflow that the cell can afford in a forward Euler step.
+A second kernel computes the tendency with every flux scaled by the ``r`` of the cell that it drains, which is
+the same for both cells that share the face [Zalesak1979](@citet). The limiter leaves positive, smooth solutions
+unchanged, and `:RK3` is positivity-preserving because its stages are convex combinations of forward Euler steps.
+`:AB2` is conservative but not positivity-preserving.
 
 ### Limitations
 
-- Refraction by bathymetry is not included.
-- Refraction by currents requires a `PolarWaveVectorGrid`.
+- Refraction by currents and by variable depth requires a `PolarWaveVectorGrid`.
+- The depth is constant in time; there is no refraction by a varying free surface.
+- Next to a steep coast, refraction by the large depth gradient may require small time steps.
 - The velocities of `PrescribedVelocities` are interpolated to cell centers before the Q-transform,
   and the Doppler velocity is interpolated back to cell faces for transport.
 

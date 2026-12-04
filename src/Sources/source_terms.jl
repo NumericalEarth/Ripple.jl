@@ -108,6 +108,13 @@ end
     return production + other_production, damping + other_damping
 end
 
+# Source terms are rebuilt field by field, so that array-valued parameters move to the device
+function Adapt.adapt_structure(to, source::AbstractSourceTerm)
+    constructor = Base.typename(typeof(source)).wrapper
+    parameters = ntuple(i -> adapt(to, getfield(source, i)), fieldcount(typeof(source)))
+    return constructor(parameters...)
+end
+
 Base.summary(source::AbstractSourceTerm) = string(nameof(typeof(source)))
 Base.show(io::IO, source::AbstractSourceTerm) = print(io, summary(source))
 
