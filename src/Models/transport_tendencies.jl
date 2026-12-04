@@ -346,10 +346,12 @@ end
     loss = Δt * Q
 
     # A margin of a few round-off errors ensures that N + Δt G ≥ 0 in floating point arithmetic.
-    # Subnormal action, for which the margin is lost to round-off, may not leave the cell at all.
+    # The margin is lost where the action, the limiter, or the limited fluxes are close to underflow,
+    # so action that is negligibly small, and fractions smaller than eps, may not leave the cell at all.
     margin = 1 - 16 * eps(FT)
-    available = ifelse(Nᵢⱼ < floatmin(FT), zero(FT), Nᵢⱼ)
+    available = ifelse(Nᵢⱼ < floatmin(FT) / eps(FT)^2, zero(FT), Nᵢⱼ)
     limited_fraction = margin * available / max(loss, floatmin(FT))
+    limited_fraction = ifelse(limited_fraction < eps(FT), zero(FT), limited_fraction)
 
     # The unlimited tendency, which is final if no cell needs limiting
     transport = (Fx⁺ - Fx⁻ + Fy⁺ - Fy⁻) * V⁻¹ + (Fκ⁺ - Fκ⁻) * κ_measure⁻¹ + (Fφ⁺ - Fφ⁻) * φ_measure⁻¹
