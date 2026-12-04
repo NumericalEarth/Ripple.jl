@@ -1,206 +1,119 @@
-import KernelAbstractions
-import KernelAbstractions: @kernel, @index
-import Oceananigans.Architectures: architecture, device, on_architecture
-
-"""
-    AbstractPropagationSmoothing
-
-Marker for the Garden-Sprinkler-Effect (GSE) alleviation strategies of
-Tolman (2002, *Ocean Modelling* 4, 269–289). Concrete subtypes plug into
-`SpectralWaveModel(...; propagation_smoothing=...)` and are applied as a
-fractional step at the end of `time_step!`. Currently:
-
-  * [`SpatialAveraging`](@ref) — Tolman 2002 §2 (the recommended
-    operational method, replaced BH87 diffusion in WAVEWATCH III).
-
-The §3 divergent-advection method has its own slot reserved for a future
-`DivergentAdvection` subtype.
-"""
-abstract type AbstractPropagationSmoothing end
-
 """
     SpatialAveraging(; αs=0.5, αn=0.5)
 
-Tolman 2002 spatial-averaging GSE alleviation. After each full
-`time_step!`, each spectral cell's physical field is replaced by a local
-average over a rectangle of half-widths
+Alleviation of the "garden sprinkler effect" by the spatial averaging of Tolman (2002). After each time step,
+the wave action in each spectral cell is replaced by the average of four values interpolated bilinearly
+at the corners of a rectangle, aligned with the propagation direction, with half-widths
 
-    L_s = αs · |Δc_g| · Δt    (along the bin's propagation direction)
-    L_n = αn · c_g · Δθ · Δt  (perpendicular)
+```math
+L_s = α_s Δc_g Δt \\qquad \\text{and} \\qquad L_n = α_n c_g Δφ Δt
+```
 
-implemented as the mean of the four corner values, each obtained by
-bilinear interpolation from the nine-point physical stencil around the
-target cell. The averaging is decoupled from the propagation, so the
-time step is unaffected — this is what makes it cheaper than BH87
-diffusion at high resolution.
+along and across the propagation direction. Here ``Δc_g`` is the difference of the deep-water group speed
+across a spectral cell and ``Δφ`` is the directional width of the cell. This mimics the dispersion of the
+continuous spectrum that a discrete spectral cell represents.
 
-`αs = αn = 0.5` matches the discrete-cell extent (the "ideal" choice in
-Eq. 15 of the paper); `αs = αn ≈ 0.75–1.5` gives stronger GSE removal at
-the cost of additional smearing.
+`SpatialAveraging` requires a polar spectral grid with uniform ``Δφ`` and a horizontally-uniform physical grid.
 """
-mutable struct SpatialAveraging{FT} <: AbstractPropagationSmoothing
+struct SpatialAveraging{FT, T, F}
     αs :: FT
     αn :: FT
-    cg_table :: Any
-    Δcg_table :: Any
-    cos_table :: Any
-    sin_table :: Any
-    Δφ :: Any
-    scratch :: Any
+    tables :: T
+    scratch :: F
 end
 
-SpatialAveraging(; αs = 0.5, αn = 0.5) =
-    SpatialAveraging(promote(float(αs), float(αn))..., nothing, nothing, nothing, nothing, nothing, nothing)
+SpatialAveraging(; αs=0.5, αn=0.5) = SpatialAveraging(promote(float(αs), float(αn))..., nothing, nothing)
 
-@inline _gse_periodic(i, N) = ifelse(i < 1, i + N, ifelse(i > N, i - N, i))
-@inline _gse_clamp(i, N) = ifelse(i < 1, 1, ifelse(i > N, N, i))
+Base.summary(s::SpatialAveraging) = string("SpatialAveraging(αs=", s.αs, ", αn=", s.αn, ")")
+Base.show(io::IO, s::SpatialAveraging) = print(io, summary(s))
 
-# Tolman 2002 Eq. 15 averaging kernel. For each (i, j, m, n) target cell, the
-# four corners of the averaging rectangle (aligned with the bin's propagation
-# axis e_s and the perpendicular e_n) are bilinearly interpolated from the
-# nine-point physical stencil and the mean is written to `N_out`.
-@kernel function _spatial_averaging_kernel!(
-    N_out, N_in,
-    cg_table, Δcg_table, cos_table, sin_table, Δφ,
-    αs, αn, dt, Δx_inv, Δy_inv,
-    Hx, Hy, iz, Nx, Ny,
-    periodic_x, periodic_y)
-    i, j, m, n = @index(Global, NTuple)
+materialize_propagation_smoothing(::Nothing, action, g) = nothing
 
-    cg = cg_table[m]
-    Δcg = Δcg_table[m]
-    cosθ = cos_table[n]
-    sinθ = sin_table[n]
+function materialize_propagation_smoothing(smoothing::SpatialAveraging, action, g)
+    spectral_grid = action.spectral_grid
+    spectral_grid isa PolarSpectralGrid ||
+        throw(ArgumentError("SpatialAveraging requires a PolarWaveVectorGrid or FrequencyDirectionGrid"))
 
-    Ls = αs * Δcg * dt
-    Ln = αn * cg * Δφ * dt
+    FT = eltype(action)
+    arch = architecture(action)
+    κ = Array(spectral_grid.κ)
+    φ = Array(spectral_grid.φ)
+    Nκ = length(κ)
 
-    Ls_x = Ls * cosθ * Δx_inv
-    Ls_y = Ls * sinθ * Δy_inv
-    Ln_x = -Ln * sinθ * Δx_inv
-    Ln_y = Ln * cosθ * Δy_inv
+    group_speed = @. sqrt(g / κ) / 2
+    group_speed_difference = [abs(group_speed[max(m - 1, 1)] - group_speed[min(m + 1, Nκ)]) / 2 for m in 1:Nκ]
 
-    acc = zero(eltype(N_out))
-    @inbounds for s1 in (-1, +1), s2 in (-1, +1)
-        di = s1 * Ls_x + s2 * Ln_x
-        dj = s1 * Ls_y + s2 * Ln_y
+    tables = (group_speed = on_architecture(arch, convert(Array{FT}, group_speed)),
+              group_speed_difference = on_architecture(arch, convert(Array{FT}, group_speed_difference)),
+              cosφ = on_architecture(arch, convert(Array{FT}, cos.(φ))),
+              sinφ = on_architecture(arch, convert(Array{FT}, sin.(φ))),
+              Δφ = convert(FT, first(Array(coordinate_spacings(spectral_grid, 2)))))
 
-        ireal = i + di
-        jreal = j + dj
-        i0 = floor(Int, ireal)
-        j0 = floor(Int, jreal)
-        wi = ireal - i0
-        wj = jreal - j0
-        i1 = i0 + 1
-        j1 = j0 + 1
-
-        i0c = ifelse(periodic_x, _gse_periodic(i0, Nx), _gse_clamp(i0, Nx))
-        i1c = ifelse(periodic_x, _gse_periodic(i1, Nx), _gse_clamp(i1, Nx))
-        j0c = ifelse(periodic_y, _gse_periodic(j0, Ny), _gse_clamp(j0, Ny))
-        j1c = ifelse(periodic_y, _gse_periodic(j1, Ny), _gse_clamp(j1, Ny))
-
-        f00 = N_in[i0c + Hx, j0c + Hy, iz, m, n]
-        f10 = N_in[i1c + Hx, j0c + Hy, iz, m, n]
-        f01 = N_in[i0c + Hx, j1c + Hy, iz, m, n]
-        f11 = N_in[i1c + Hx, j1c + Hy, iz, m, n]
-
-        one_w = one(wi)
-        acc += (one_w - wi) * (one_w - wj) * f00 + wi * (one_w - wj) * f10 +
-               (one_w - wi) * wj * f01 + wi * wj * f11
-    end
-
-    four = one(acc) + one(acc) + one(acc) + one(acc)
-    @inbounds N_out[i + Hx, j + Hy, iz, m, n] = acc / four
+    return SpatialAveraging(convert(FT, smoothing.αs), convert(FT, smoothing.αn), tables, similar(action))
 end
 
-# Lazily populate the per-bin tables that `_spatial_averaging_kernel!` reads.
-function ensure_spatial_averaging_tables!(averaging::SpatialAveraging, model)
-    cgrid = model.spectral_grid
-    Nx, Ny, Nκ, Nφ = size(model.action)
-    FT = eltype(model.action)
-    gravity = FT(9.81)
-    arch = architecture(model.grid)
+"""
+    apply_propagation_smoothing!(model, smoothing, Δt)
 
-    if averaging.cg_table === nothing || length(averaging.cg_table) != Nκ
-        κ = Array(cgrid.κ)
-        cg = zeros(FT, Nκ)
-        Δcg = zeros(FT, Nκ)
-        for m in 1:Nκ
-            cg[m] = FT(1) / FT(2) * sqrt(gravity / κ[m])
-        end
-        for m in 1:Nκ
-            cg_lo = m == 1  ? cg[1]  : FT(1) / FT(2) * sqrt(gravity / κ[m - 1])
-            cg_hi = m == Nκ ? cg[Nκ] : FT(1) / FT(2) * sqrt(gravity / κ[m + 1])
-            Δcg[m] = abs(cg_lo - cg_hi) / FT(2)
-        end
-        averaging.cg_table = on_architecture(arch, cg)
-        averaging.Δcg_table = on_architecture(arch, Δcg)
-    end
+Smooth the wave action of `model` after a time step of `Δt`.
+"""
+apply_propagation_smoothing!(model, ::Nothing, Δt) = nothing
 
-    if averaging.cos_table === nothing || length(averaging.cos_table) != Nφ
-        φ = Array(cgrid.φ)
-        cs = zeros(FT, Nφ)
-        sn = zeros(FT, Nφ)
-        for n in 1:Nφ
-            cs[n] = cos(φ[n])
-            sn[n] = sin(φ[n])
-        end
-        averaging.cos_table = on_architecture(arch, cs)
-        averaging.sin_table = on_architecture(arch, sn)
-        averaging.Δφ = FT(first(Array(coordinate_spacings(cgrid, 2))))
-    end
-
-    if averaging.scratch === nothing || size(averaging.scratch) != size(model.action)
-        averaging.scratch = similar(model.action)
-    end
-
-    return averaging
-end
-
-# Apply the chosen GSE-alleviation method as a post-step fractional step. The
-# default no-op covers `nothing`; concrete strategies override.
-apply_propagation_smoothing!(model, ::Nothing, dt) = model
-
-function apply_propagation_smoothing!(model, averaging::SpatialAveraging, dt)
-    ensure_spatial_averaging_tables!(averaging, model)
-
+function apply_propagation_smoothing!(model, smoothing::SpatialAveraging, Δt)
     grid = model.grid
-    cgrid = model.spectral_grid
-    Nx, Ny, Nκ, Nφ = size(model.action)
-    Hx, Hy, iz = product_field_data_indices(model.action)
+    N = model.action
+    Ñ = smoothing.scratch
+    # The rectangle has no extent in Flat directions
+    Δx⁻¹ = topology(grid, 1) === Flat ? zero(eltype(N)) : 1 / uniform_spacing(grid, 1)
+    Δy⁻¹ = topology(grid, 2) === Flat ? zero(eltype(N)) : 1 / uniform_spacing(grid, 2)
+    periodic_x = topology(grid, 1) === Periodic
+    periodic_y = topology(grid, 2) === Periodic
 
-    Δx = first(xspacings(grid))
-    Δy = first(yspacings(grid))
+    launch!(architecture(grid), grid, size(N), _average_over_propagation_rectangle!,
+            Ñ.data, N.data, smoothing.tables, smoothing.αs, smoothing.αn, convert(eltype(N), Δt),
+            Δx⁻¹, Δy⁻¹, size(grid, 1), size(grid, 2), periodic_x, periodic_y)
 
-    topology = Oceananigans.Grids.topology(grid)
-    periodic_x = topology[1] === Oceananigans.Grids.Periodic
-    periodic_y = topology[2] === Oceananigans.Grids.Periodic
+    copyto!(N, Ñ)
 
-    arch = architecture(grid)
-    kernel = _spatial_averaging_kernel!(device(arch), (8, 8, 1, 1), (Nx, Ny, Nκ, Nφ))
-    kernel(flat_data(averaging.scratch), flat_data(model.action),
-           averaging.cg_table, averaging.Δcg_table,
-           averaging.cos_table, averaging.sin_table, averaging.Δφ,
-           convert(eltype(model.action), averaging.αs),
-           convert(eltype(model.action), averaging.αn),
-           convert(eltype(model.action), dt),
-           1 / Δx, 1 / Δy,
-           Hx, Hy, iz, Nx, Ny,
-           periodic_x, periodic_y)
-    KernelAbstractions.synchronize(device(arch))
-
-    # Swap the freshly-averaged values back into model.action. Use a KA kernel
-    # to stay GPU-friendly.
-    swap = _spatial_averaging_copy!(device(arch), (8, 8, 1, 1), (Nx, Ny, Nκ, Nφ))
-    swap(flat_data(model.action), flat_data(averaging.scratch), Hx, Hy, iz)
-    KernelAbstractions.synchronize(device(arch))
-
-    return model
+    return nothing
 end
 
-@kernel function _spatial_averaging_copy!(N_dest, N_src, Hx, Hy, iz)
+@inline wrapped_index(i, N, periodic) = ifelse(periodic, periodic_index(i, N), clamped_index(i, N))
+
+@kernel function _average_over_propagation_rectangle!(Ñ, N, tables, αs, αn, Δt, Δx⁻¹, Δy⁻¹, Nx, Ny, periodic_x, periodic_y)
     i, j, m, n = @index(Global, NTuple)
-    ix = i + Hx
-    jy = j + Hy
-    @inbounds N_dest[ix, jy, iz, m, n] = N_src[ix, jy, iz, m, n]
+
+    @inbounds begin
+        Ls = αs * tables.group_speed_difference[m] * Δt
+        Ln = αn * tables.group_speed[m] * tables.Δφ * Δt
+        cosφ = tables.cosφ[n]
+        sinφ = tables.sinφ[n]
+    end
+
+    # Half-widths of the averaging rectangle in index space
+    Ls_x = Ls * cosφ * Δx⁻¹
+    Ls_y = Ls * sinφ * Δy⁻¹
+    Ln_x = -Ln * sinφ * Δx⁻¹
+    Ln_y = Ln * cosφ * Δy⁻¹
+
+    total = zero(eltype(Ñ))
+
+    @inbounds for s₁ in (-1, 1), s₂ in (-1, 1)
+        x = i + s₁ * Ls_x + s₂ * Ln_x
+        y = j + s₁ * Ls_y + s₂ * Ln_y
+        i₀ = unsafe_trunc(Int, floor(x))
+        j₀ = unsafe_trunc(Int, floor(y))
+        wx = x - i₀
+        wy = y - j₀
+
+        i₁ = wrapped_index(i₀ + 1, Nx, periodic_x)
+        j₁ = wrapped_index(j₀ + 1, Ny, periodic_y)
+        i₀ = wrapped_index(i₀, Nx, periodic_x)
+        j₀ = wrapped_index(j₀, Ny, periodic_y)
+
+        total += (1 - wx) * (1 - wy) * N[i₀, j₀, 1, m, n] + wx * (1 - wy) * N[i₁, j₀, 1, m, n] +
+                 (1 - wx) * wy * N[i₀, j₁, 1, m, n] + wx * wy * N[i₁, j₁, 1, m, n]
+    end
+
+    @inbounds Ñ[i, j, 1, m, n] = total / 4
 end

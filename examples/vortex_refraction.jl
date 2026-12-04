@@ -1,175 +1,134 @@
-# # Wave Refraction Through A Barotropic Vortex
+# # Swell crossing an ocean eddy
 #
-# This example refracts an initially uniform, narrow-banded wave-action
-# field through a barotropic Gaussian vortex. The vortex velocity is the
-# Lagrangian-mean current ``u^L``. Two physical effects act on the action:
-# Doppler-shifted physical transport at ``c_g + u^L``, and kinematic
-# refraction ``\nabla_k \cdot (c_k N)`` driven by gradients of ``u^L``.
-# Both are applied in a single fused KA kernel that uses 5th-order WENO in
-# all four directions, and the model is advanced with RK3 via an
-# `Oceananigans.Simulation`. The resulting movie shows the spectrum
-# evolving spatially through ``m_0``, ``\kappa_\mathrm{rms}``, and the
-# mean direction.
+# Ocean eddies refract swell, and focus it into streaks of enhanced and reduced wave height.
+# In this example, a uniform field of 150-meter swell crosses an eddy that is 50 km wide.
+#
+# Waves are coupled to currents through the Doppler-shifted dispersion relation of
+# [VannesteYoung2026](@citet),
+#
+# ```math
+# Ω = σ(κ) + \boldsymbol{k} ⋅ \boldsymbol{U}(x, y, κ) ,
+# \qquad \text{where} \qquad
+# \boldsymbol{U} = \int_{-d}^0 \boldsymbol{u}^L(x, y, z) \, Q(z, κ) \, \mathrm{d} z ,
+# ```
+#
+# is a vertical average of the Lagrangian-mean current, weighted towards the depths that the waves feel.
+# The current advects the wave action, and its gradients refract it.
 
-using Oceananigans, Ripple
+using Oceananigans
+using Oceananigans.Units
+using Ripple
 using CairoMakie
 using Printf
 
-CairoMakie.activate!(type = "png")
-
-# ## Grid setup
+# ## Grids
 #
-# A 64²×16 horizontal periodic grid with halo wide enough for WENO5.
-# Spectral grid: four ``\kappa`` rings and sixteen direction bins.
+# The domain is periodic, 200 km on a side and 200 m deep.
 
-Nx = Ny = 64
-Nz = 16
-Lx = Ly = 80.0
-Lz = 1.0
+L = 200kilometers
+grid = RectilinearGrid(size=(96, 96, 8), halo=(3, 3, 3), x=(0, L), y=(0, L), z=(-200, 0),
+                       topology=(Periodic, Periodic, Bounded))
 
-grid = RectilinearGrid(CPU();
-                       size     = (Nx, Ny, Nz),
-                       halo     = (3, 3, 3),
-                       x        = (0, Lx),
-                       y        = (0, Ly),
-                       z        = (-Lz, 0),
-                       topology = (Periodic, Periodic, Bounded))
+# The spectral grid resolves wavelengths between 100 and 300 meters and 36 directions.
 
-spectral_grid = PolarWaveVectorGrid(; κ = range(0.30, 0.50; length = 4),
-                                      φ = range(0, 2pi; length = 17)[1:16])
+spectral_grid = PolarWaveVectorGrid(κ=range(2π / 300, 2π / 100, length=12),
+                                    φ=range(-π, π, length=37)[1:36])
 
-# ## Vortex velocity field
+# ## An eddy
 #
-# Set the velocity from a streamfunction so the depth-uniform vortex flow
-# is exactly nondivergent. For a Gaussian-cored vortex with peak azimuthal
-# speed ``U_0`` at radius ``a``,
-#
-# ```math
-# \psi(x, y) = U_0\, a\, \sqrt{e} \left( 1 - \exp\!\left( -\frac{(x - x_c)^2 + (y - y_c)^2}{2 a^2} \right) \right),
-# ```
-#
-# whose gradient gives ``u = -\partial_y \psi`` and ``v = +\partial_x \psi``.
-# Set ``\psi`` on a `CenterField`, then differentiate it with Oceananigans
-# AbstractOperations and interpolate the result back to cell centers.
+# The eddy has the Gaussian streamfunction ``ψ = ψ₀ \exp(-r² / 2R²)``, where ``r`` is the distance from the
+# center of the domain, and decays with depth over 100 m. Computing the velocities ``u = -∂_y ψ`` and
+# ``v = ∂_x ψ`` from a streamfunction ensures that the current is non-divergent.
 
-xc, yc = Lx / 2, Ly / 2
-a  = Lx / 8
-U0 = 0.4
-
-ψ_vortex(x, y) = U0 * a * sqrt(exp(1)) *
-                 (1 - exp(-((x - xc)^2 + (y - yc)^2) / (2 * a^2)))
+R = 25kilometers
+maximum_speed = 1 # m s⁻¹
+ψ₀ = maximum_speed * R * exp(1/2)
 
 ψ = Field{Face, Face, Center}(grid)
-set!(ψ, (x, y, z) -> ψ_vortex(x, y))
-fill_halo_regions!(ψ)
+set!(ψ, (x, y, z) -> ψ₀ * exp(-((x - L/2)^2 + (y - L/2)^2) / 2R^2) * exp(z / 100))
 
-u_field = Field(-∂y(ψ))   # (Face,   Center, Center)
-v_field = Field(+∂x(ψ))   # (Center, Face,   Center)
-compute!(u_field)
-compute!(v_field);
+u = Field(-∂y(ψ))
+v = Field(∂x(ψ))
+nothing #hide
 
-# Static plot of the vortex speed field. The speed is an AbstractOperation
-# that Documenter/Makie can plot directly.
+# ## Model
 
-xs = xnodes(grid)
-ys = ynodes(grid)
+model = SpectralWaveModel(grid, spectral_grid; velocities=(; u, v), timestepper=:RK3)
 
-speed = Field(sqrt(u_field^2 + v_field^2); indices = (:, :, grid.Nz))
+# The swell initially has a significant wave height of 2 m and a peak period of 10 s,
+# and travels in the ``+x`` direction with a directional spread of 10 degrees.
 
-let
-    fig = Figure(size = (640, 540))
-    ax  = Axis(fig[1, 1]; title  = "Barotropic vortex |U| (m/s)",
-                           xlabel = "x (m)", ylabel = "y (m)", aspect = 1)
-    hm  = heatmap!(ax, speed; colormap = :viridis)
-    Colorbar(fig[1, 2], hm)
-    fig
+swell = JONSWAPSpectrum(Hs=2, Tp=10, direction=0, spread=deg2rad(10))
+set!(model, N=swell)
+
+# ## Simulation
+#
+# Swell with a peak period of 10 s travels at 8 m s⁻¹, and crosses the eddy in less than two hours.
+# We stop before the swell that has crossed the eddy re-enters the periodic domain and reaches the eddy again.
+
+simulation = Simulation(model, Δt=1minute, stop_time=5hours)
+
+Hs = significant_wave_height(model.action)
+φ̄ = mean_direction(model.action)
+
+function progress(sim)
+    compute!(Hs)
+    @info @sprintf("Time: %s, extrema(Hs): (%.2f, %.2f) m", prettytime(sim), minimum(Hs), maximum(Hs))
+    return nothing
 end
 
-# ## Wave model
+add_callback!(simulation, progress, IterationInterval(100))
+
+simulation.output_writers[:waves] = JLD2Writer(model, (; Hs, φ̄),
+                                               filename = "vortex_refraction.jld2",
+                                               schedule = TimeInterval(10minutes),
+                                               overwrite_files = true)
+
+run!(simulation)
+
+# ## Results
 #
-# The `velocities` kwarg builds the wave-current coupling internally; here
-# we pass the prescribed vortex as a NamedTuple. The fused refraction
-# kernel handles physical and spectral transport together when both CWCM
-# coupling and `spectral_advection` are set (both defaults).
+# The eddy steers the swell, which converges into streaks of enhanced
+# significant wave height downstream of the eddy, flanked by regions of reduced wave height.
 
-model = SpectralWaveModel(grid, spectral_grid;
-                          velocities  = (; u = u_field, v = v_field),
-                          sources     = nothing,
-                          timestepper = :RK3);
+Hs = FieldTimeSeries("vortex_refraction.jld2", "Hs")
+φ̄ = FieldTimeSeries("vortex_refraction.jld2", "φ̄")
+times = Hs.times
+x, y, _ = nodes(Hs)
+x = x ./ 1kilometer
+y = y ./ 1kilometer
 
-# Narrow-banded Gaussian initial condition, uniform in ``(x, y)``, peaking
-# at ``\kappa \approx 0.4`` and direction ``\varphi \approx 0`` (waves
-# travelling in ``+x``).
+speed = Field(sqrt(u^2 + v^2))
+surface_speed = interior(speed, :, :, size(grid, 3))
 
-κ0 = 0.4
-σκ = 0.05
-σφ = 0.30
-set!(model, N = (x, y, kx, ky) -> begin
-    κ = hypot(kx, ky)
-    φ = atan(ky, kx)
-    exp(-((κ - κ0) / σκ)^2 - (sin(φ / 2)^2) / σφ^2)
-end);
+n = Observable(length(times))
+Hsₙ = @lift interior(Hs[$n], :, :, 1)
+φ̄ₙ = @lift rad2deg.(interior(φ̄[$n], :, :, 1))
+title = @lift "Swell crossing an eddy after " * prettytime(times[$n])
 
-# ## Time loop
-#
-# 400 RK3 steps of ``\Delta t = 0.05\,\mathrm{s}`` for a total of 20 s, run
-# via an `Oceananigans.Simulation`. Snapshots are captured between
-# segments for the animation.
+fig = Figure(size=(1000, 480))
+Label(fig[0, 1:4], title, fontsize=18)
+ax_h = Axis(fig[1, 1], xlabel="x (km)", ylabel="y (km)", aspect=1, title="Significant wave height (m)")
+ax_φ = Axis(fig[1, 3], xlabel="x (km)", ylabel="y (km)", aspect=1, title="Mean wave direction (degrees)")
 
-dt           = 0.05
-total_time   = 20.0
-steps        = Int(round(total_time / dt))
-frame_stride = max(1, steps ÷ 60)
+hm = heatmap!(ax_h, x, y, Hsₙ, colormap=:balance, colorrange=(1, 3))
+Colorbar(fig[1, 2], hm)
+hm = heatmap!(ax_φ, x, y, φ̄ₙ, colormap=:balance, colorrange=(-15, 15))
+Colorbar(fig[1, 4], hm)
 
-slab(f) = Array(interior(f))[:, :, 1]
-
-m0_frames   = Matrix{Float64}[slab(m0(model.action))]
-krms_frames = Matrix{Float64}[slab(root_mean_square_wavenumber(model.action))]
-dir_frames  = Matrix{Float64}[slab(mean_direction(model.action))]
-times       = Float64[0.0]
-
-remaining = steps
-while remaining > 0
-    chunk             = min(frame_stride, remaining)
-    target_iteration  = model.clock.iteration + chunk
-    simulation        = Simulation(model; Δt = dt, stop_iteration = target_iteration, verbose = false)
-    run!(simulation)
-    push!(m0_frames,   slab(m0(model.action)))
-    push!(krms_frames, slab(root_mean_square_wavenumber(model.action)))
-    push!(dir_frames,  slab(mean_direction(model.action)))
-    push!(times,       model.clock.time)
-    global remaining -= chunk
+for ax in (ax_h, ax_φ)
+    contour!(ax, x, y, surface_speed, levels=[0.25, 0.5, 0.75], color=(:black, 0.4), linewidth=1)
 end
 
-# ## Three-panel animation
+save("vortex_refraction.png", fig)
+nothing #hide
+
+# ![](vortex_refraction.png)
 #
-# ``m_0`` (total action), ``\kappa_\mathrm{rms}``, and the mean direction
-# evolve together as the packet bends through the vortex.
+# Contours show the surface speed of the eddy. And now a movie:
 
-m0_limits   = (minimum(minimum.(m0_frames)),   maximum(maximum.(m0_frames)))
-krms_limits = (minimum(minimum.(krms_frames)), maximum(maximum.(krms_frames)))
-dir_lim     = max(maximum(maximum.(abs, dir_frames)), 0.05)
-
-m0_obs    = Observable(m0_frames[1])
-krms_obs  = Observable(krms_frames[1])
-dir_obs   = Observable(dir_frames[1])
-title_obs = Observable("t = 0.00 s")
-
-fig = Figure(size = (1320, 480))
-ax1 = Axis(fig[1, 1]; title = "m₀ (total action)",       xlabel = "x", ylabel = "y", aspect = 1)
-ax2 = Axis(fig[1, 3]; title = "κᵣₘₛ (rad/m)",            xlabel = "x", ylabel = "y", aspect = 1)
-ax3 = Axis(fig[1, 5]; title = "mean direction (rad)",    xlabel = "x", ylabel = "y", aspect = 1)
-hm1 = heatmap!(ax1, xs, ys, m0_obs;   colormap = :viridis, colorrange = m0_limits)
-hm2 = heatmap!(ax2, xs, ys, krms_obs; colormap = :magma,   colorrange = krms_limits)
-hm3 = heatmap!(ax3, xs, ys, dir_obs;  colormap = :balance, colorrange = (-dir_lim, dir_lim))
-Colorbar(fig[1, 2], hm1); Colorbar(fig[1, 4], hm2); Colorbar(fig[1, 6], hm3)
-Label(fig[0, :], title_obs; fontsize = 18, halign = :center)
-
-record(fig, "vortex_refraction.mp4", eachindex(m0_frames); framerate = 12) do idx
-    m0_obs[]    = m0_frames[idx]
-    krms_obs[]  = krms_frames[idx]
-    dir_obs[]   = dir_frames[idx]
-    title_obs[] = @sprintf("Wave action through barotropic vortex — t = %5.2f s", times[idx])
+record(fig, "vortex_refraction.mp4", 1:length(times), framerate=12) do nn
+    n[] = nn
 end
 nothing #hide
 
