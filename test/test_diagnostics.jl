@@ -32,17 +32,18 @@
 
     @testset "Peaks and directions" begin
         grid = RectilinearGrid(arch; size=(2, 2, 1), extent=(1, 1, 1))
-        spectral_grid = PolarWaveVectorGrid(arch; κ=[1.0, 2.0, 4.0], φ=range(0, 2π, length=9)[1:8])
+        spectral_grid = PolarWaveVectorGrid(arch; κ=[1.0, 4.0, 9.0], φ=range(0, 2π, length=9)[1:8])
         N = WaveActionField(grid, spectral_grid)
 
-        # A spectrum that peaks at κ = 2 and φ = π/2
-        set!(N, (x, y, kx, ky) -> abs(kx) < 1e-12 && ky ≈ 2 ? 10 : 0.1)
+        # A spectrum that peaks at κ = 4 and φ = π/2. Radial peaks are located in √κ ∝ frequency,
+        # in which the grid is uniform, so the parabolic refinement of this symmetric peak is exact.
+        set!(N, (x, y, kx, ky) -> abs(kx) < 1e-12 && ky ≈ 4 ? 10 : 0)
         @test all(host(peak_direction(N)) .≈ π / 2)
-        @test all(host(peak_wavenumber(N)) .≈ 2)
-        @test all(host(deep_water_peak_phase_speed(N; gravitational_acceleration=8)) .≈ 2)
-        @test all(host(wave_age(N, 4; gravitational_acceleration=8)) .≈ 0.5)
-        @test all(host(wave_age(N, fill(4.0, 2, 2); gravitational_acceleration=8)) .≈ 0.5)
-        @test all(host(wave_age(N, (x, y, t) -> 4 + t; time=4, gravitational_acceleration=8)) .≈ 0.25)
+        @test all(host(peak_wavenumber(N)) .≈ 4)
+        @test all(host(deep_water_peak_phase_speed(N; gravitational_acceleration=16)) .≈ 2)
+        @test all(host(wave_age(N, 4; gravitational_acceleration=16)) .≈ 0.5)
+        @test all(host(wave_age(N, fill(4.0, 2, 2); gravitational_acceleration=16)) .≈ 0.5)
+        @test all(host(wave_age(N, (x, y, t) -> 4 + t; time=4, gravitational_acceleration=16)) .≈ 0.25)
         @test all(isapprox.(host(mean_direction(N)), π / 2; atol=1e-2))
 
         ex, ey = mean_direction_vector(N)
@@ -54,6 +55,36 @@
         set!(C, (x, y, kx, ky) -> kx > 0 && ky > 0 ? 3 : 1)
         @test all(host(peak_direction(C)) .≈ π / 4)
         @test all(host(peak_wavenumber(C)) .≈ sqrt(2))
+    end
+
+    @testset "Peaks of JONSWAP spectra on non-uniform and linear grids" begin
+        # For γ = 1, the frequency spectrum E(f) of a JONSWAP spectrum peaks exactly at 1 / Tp
+        grid = column_grid()
+        g = 9.81
+        Tp = 10
+        fₚ = 1 / Tp
+        κₚ = (2π * fₚ)^2 / g
+        φ = range(0, 2π, length=37)[1:36]
+        spectrum = JONSWAPSpectrum(Hs=2, Tp=Tp, gamma=1)
+
+        # Geometric spacing of 5%, linear spacing, and coarse geometric spacing of 15%
+        for (frequency, tolerance) in (([0.04 * 1.05^(m - 1) for m in 1:60], 5e-3),
+                                       (collect(0.03:0.005:0.6), 5e-3),
+                                       ([0.04 * 1.15^(m - 1) for m in 1:24], 2e-2))
+            N = WaveActionField(grid, FrequencyDirectionGrid(arch; frequency, φ, gravitational_acceleration=g))
+            set!(N, spectrum)
+            @test host(peak_period(N))[1] ≈ Tp rtol=tolerance
+            @test host(peak_frequency(N))[1] ≈ fₚ rtol=tolerance
+            @test host(peak_wavenumber(N))[1] ≈ κₚ rtol=2tolerance
+        end
+
+        for κ in (collect(range(0.005, 0.3, length=120)), [0.005 * 1.08^(m - 1) for m in 1:50])
+            N = WaveActionField(grid, PolarWaveVectorGrid(arch; κ, φ))
+            set!(N, spectrum)
+            @test host(peak_wavenumber(N))[1] ≈ κₚ rtol=1e-2
+            @test host(deep_water_peak_phase_speed(N; gravitational_acceleration=g))[1] ≈ sqrt(g / κₚ) rtol=5e-3
+            @test host(wave_age(N, 15; gravitational_acceleration=g))[1] ≈ sqrt(g / κₚ) / 15 rtol=5e-3
+        end
     end
 
     @testset "Frequency diagnostics" begin
@@ -71,9 +102,11 @@
         f₃ = cpu_spectral_grid.frequency[3]
         κ₃ = cpu_spectral_grid.κ[3]
         set!(N, (x, y, kx, ky) -> hypot(kx, ky) ≈ κ₃ ? 10 : 1)
-        @test host(peak_frequency(N))[1] == f₃
-        @test host(peak_period(N))[1] == 1 / f₃
-        @test host(peak_wavenumber(N))[1] == κ₃
+        # The parabolic refinement of a single-cell spike stays within the neighboring cells
+        f₂, f₄ = cpu_spectral_grid.frequency[2], cpu_spectral_grid.frequency[4]
+        @test f₂ < host(peak_frequency(N))[1] < f₄
+        @test host(peak_period(N))[1] ≈ 1 / host(peak_frequency(N))[1]
+        @test host(peak_wavenumber(N))[1] ≈ κ₃ rtol=0.1
 
         P = WaveActionField(grid, polar_grid())
         @test_throws ArgumentError mean_frequency(P)

@@ -372,4 +372,72 @@
         grid = LatitudeLongitudeGrid(arch; size=(16, 8), longitude=(0, 60), latitude=(-30, 30), topology=(Periodic, Bounded, Flat))
         @test_throws ArgumentError SpectralWaveModel(grid, polar_grid())
     end
+
+    @testset "Two-way coupling: wind-driven inertial oscillation" begin
+        # Waves relax towards N★ at rate α and force the Lagrangian-mean current through ∂ₜp,
+        # ∂ₜuᴸ + f ẑ × uᴸ = ∂ₜp, so that uᴸ + i vᴸ = α p★ / (α - i f) (e^{-i f t} - e^{-α t})
+        # (Vanneste and Young 2026). Coriolis does no work, so the kinetic energy equals the work ∫∫ uᴸ⋅∂ₜp dz dt,
+        # and once the waves are fully grown the coupled energy ∫ |uᴸ|²/2 dz + ∫∫ σ N d²k is conserved.
+        f = 1e-4
+        α = 2f
+        wave_grid = RectilinearGrid(arch; size=(1, 1), x=(0, 1), y=(0, 1), topology=(Periodic, Periodic, Flat))
+        spectral_grid = PolarWaveVectorGrid(arch; κ=[0.02 * 1.15^(m - 1) for m in 1:16], φ=range(-π, π, length=9)[1:8])
+        target = JONSWAPSpectrum(Hs=2, Tp=8, direction=0)
+
+        Nz = 32
+        z = [-100 * (1 - k / Nz)^2 for k in 0:Nz]
+        ocean_grid = RectilinearGrid(arch; size=(1, 1, Nz), x=(0, 1), y=(0, 1), z, topology=(Periodic, Periodic, Bounded))
+        ∂t_pu = XFaceField(ocean_grid)
+        ∂t_pv = YFaceField(ocean_grid)
+        ocean = HydrostaticFreeSurfaceModel(ocean_grid; coriolis=FPlane(; f), momentum_advection=nothing,
+                                            buoyancy=nothing, tracers=(), forcing=(u=∂t_pu, v=∂t_pv),
+                                            timestepper=:SplitRungeKutta3)
+        u, v, _ = ocean.velocities
+        waves = SpectralWaveModel(wave_grid, spectral_grid; velocities=PrescribedVelocities(u, v),
+                                  sources=RelaxationToSpectrum(target; timescale=1/α),
+                                  horizontal_advection=nothing, timestepper=:RK3)
+        coupling = waves.coupling
+        N⁻ = deepcopy(waves.action)
+
+        Δz = Array(zspacings(ocean_grid, Center())[:])
+        column(field) = Array(interior(field, 1, 1, :))
+        kinetic_energy() = sum((column(u) .^ 2 .+ column(v) .^ 2) ./ 2 .* Δz)
+        work_density() = sum((column(u) .* column(∂t_pu) .+ column(v) .* column(∂t_pv)) .* Δz)
+        wave_energy() = total_deep_water_energy(waves.action)
+
+        # Waves and current are advanced over the same interval: the waves step from N⁻ to N⁺ with the
+        # current at the start of the step, then the current steps with ∂ₜp = (p⁺ - p⁻) / Δt.
+        # ∂ₜp is constant over the ocean step, so the trapezoidal rule integrates the work accurately.
+        Δt = 10minutes
+        work = 0.0
+        energies = Float64[]
+        for _ in 1:round(Int, 2days / Δt)
+            copyto!(N⁻.data, waves.action.data)
+            time_step!(waves, Δt)
+            compute_pseudomomentum_tendency!(∂t_pu, ∂t_pv, waves.action, N⁻, Δt, coupling.depth, coupling.qtransform)
+            work_before = work_density()
+            time_step!(ocean, Δt)
+            work += Δt * (work_before + work_density()) / 2
+            update_coupling!(waves)
+            push!(energies, wave_energy() + kinetic_energy())
+        end
+        @test waves.clock.time ≈ ocean.clock.time
+
+        N★ = WaveActionField(wave_grid, spectral_grid)
+        set!(N★, target)
+        p★u, _ = pseudomomentum_fields(N★, coupling.depth, coupling.qtransform)
+        p★ = column(p★u)
+        t = ocean.clock.time
+        analytic = @. α * p★ / (α - im * f) * (exp(-im * f * t) - exp(-α * t))
+
+        @test column(u) ≈ real.(analytic) atol=1e-3 * maximum(abs, p★)
+        @test column(v) ≈ imag.(analytic) atol=1e-3 * maximum(abs, p★)
+        @test kinetic_energy() ≈ α^2 * sum(p★ .^ 2 .* Δz) / 2 / (α^2 + f^2) rtol=1e-3
+        @test abs(kinetic_energy() - work) < 2e-4 * kinetic_energy()
+
+        # Over the last half day, the waves are fully grown and the coupled energy is conserved
+        # to a small fraction of the kinetic energy (time stepping of Coriolis is slightly dissipative)
+        last_half_day = energies[end - round(Int, 12hours / Δt):end]
+        @test maximum(last_half_day) - minimum(last_half_day) < 2e-4 * kinetic_energy()
+    end
 end

@@ -22,6 +22,7 @@ examples = [
     "Growth of waves under a steady wind" => "duration_limited_growth",
     "The garden sprinkler effect" => "garden_sprinkler",
     "Waves under a translating hurricane" => "translating_hurricane",
+    "Inertial oscillations driven by growing waves" => "wind_driven_inertial_oscillation",
 ]
 
 for (title, name) in examples
@@ -48,7 +49,12 @@ pages = [
     "Theory" => "theory.md",
     "Building models" => "model.md",
     "Examples" => vcat("Overview" => "examples.md", example_pages),
-    "Library" => "api_reference.md",
+    "Library" => ["Grids and fields" => "library/grids_and_fields.md",
+                  "Diagnostics" => "library/diagnostics.md",
+                  "Initial conditions and winds" => "library/initial_conditions_and_winds.md",
+                  "Wave-current coupling" => "library/coupling.md",
+                  "Source terms" => "library/sources.md",
+                  "Models" => "library/models.md"],
     "References" => "references.md",
 ]
 

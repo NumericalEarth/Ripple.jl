@@ -154,6 +154,76 @@ cells. `PrescribedVelocities` supplies `uᴸ` externally; `PseudomomentumVelocit
 uses the model action to refresh a self-coupled pseudomomentum velocity before
 each tendency evaluation.
 
+## Coupling To The Lagrangian-Mean Flow
+
+In the consistent wave-current model (CWCM) of [VannesteYoung2026](@citet), wave action
+``N`` (written ``\mathcal{N}`` by Vanneste and Young) obeys the action balance above with
+``\Omega = \sigma + \boldsymbol{k} \cdot \boldsymbol{U}`` (their ``\boldsymbol{\mathcal{U}}``),
+and the Lagrangian-mean velocity ``\boldsymbol{u}^L`` obeys the Craik-Leibovich equations
+[CraikLeibovich1976](@citep),
+
+```math
+\partial_t (\boldsymbol{u}^L - \boldsymbol{p})
++ \left[ \boldsymbol{f} + \nabla \times (\boldsymbol{u}^L - \boldsymbol{p}) \right] \times \boldsymbol{u}^L
++ \nabla \pi = \boldsymbol{u}^{\circ} ,
+\qquad
+\nabla \cdot \boldsymbol{u}^L = 0 ,
+```
+
+with a rigid lid, ``w^L = 0`` at ``z = 0``, and no normal flow through the bottom ``z = -d``.
+Here ``\pi`` is a modified pressure, ``\boldsymbol{u}^{\circ}`` is a forcing of the mean flow,
+and Vanneste and Young write the pseudomomentum ``\boldsymbol{p}`` in sans-serif. The waves force the flow
+through the time derivative of the pseudomomentum and through the vortex force
+``-(\nabla \times \boldsymbol{p}) \times \boldsymbol{u}^L``. Equivalently, in a form that exposes
+the momentum flux,
+
+```math
+\partial_t u^L_i - \partial_t p_i - p_j \partial_i u^L_j
++ \partial_j (u^L_i u^L_j - p_i u^L_j)
++ (\boldsymbol{f} \times \boldsymbol{u}^L)_i + \partial_i \tilde{\pi} = u^{\circ}_i ,
+\qquad
+\tilde{\pi} = \pi + \boldsymbol{p} \cdot \boldsymbol{u}^L - \tfrac{1}{2} |\boldsymbol{u}^L|^2 .
+```
+
+Without forcing (``N^{\circ} = 0`` and ``\boldsymbol{u}^{\circ} = 0``), the coupled system conserves the energy
+
+```math
+E = \int \left( \int_{-d}^{0} \tfrac{1}{2} |\boldsymbol{u}^L|^2 \, dz
++ \iint \sigma N \, d^2\boldsymbol{k} \right) d^2\boldsymbol{x} ,
+```
+
+the sum of the mean-flow kinetic energy and the intrinsic wave energy (eq. 34 of [VannesteYoung2026](@citet)).
+The two parts exchange energy through ``\int \boldsymbol{u}^L \cdot \partial_t \boldsymbol{p} \, dz``,
+and forcing of the action, ``N^{\circ}``, supplies energy at the rate ``\iint \Omega N^{\circ} d^2\boldsymbol{k}``,
+which includes the Doppler contribution ``\iint \boldsymbol{k} \cdot \boldsymbol{U} N^{\circ} d^2\boldsymbol{k}``.
+The Eulerian-mean velocity is ``\boldsymbol{u}^E = \boldsymbol{u}^L - \boldsymbol{p}``,
+so ``\boldsymbol{p}`` plays the role of the Stokes drift.
+
+### Mapping onto Ripple
+
+Ripple solves the wave half of the CWCM. The current half is solved by another model, for example
+an Oceananigans `HydrostaticFreeSurfaceModel` or `NonhydrostaticModel` whose velocities are ``\boldsymbol{u}^L``:
+
+| CWCM | Ripple |
+|:-----|:-------|
+| ``N``, ``\partial_t N`` | `model.action`, `time_step!(model, Δt)` |
+| ``\boldsymbol{U} = \int Q \boldsymbol{u}^L dz`` | `PrescribedVelocities(u, v)`, refreshed by `update_coupling!(model)` |
+| ``\boldsymbol{p} = \iint Q \boldsymbol{k} N d^2\boldsymbol{k}`` | [`pseudomomentum_fields`](@ref) |
+| ``\partial_t \boldsymbol{p}`` | [`compute_pseudomomentum_tendency!`](@ref) from ``N`` before and after a step |
+| ``\iint \sigma N d^2\boldsymbol{k}`` | [`deep_water_energy_density`](@ref), [`total_deep_water_energy`](@ref) |
+
+`compute_pseudomomentum_tendency!` evaluates ``(\boldsymbol{p}^{+} - \boldsymbol{p}^{-}) / \Delta t`` on the cells of the
+current model's grid, which can be passed to that model as a forcing `Field`. The vortex force
+``-(\nabla \times \boldsymbol{p}) \times \boldsymbol{u}^L`` and the ``p_j \partial_i u^L_j`` term are not yet
+assembled by Ripple, so complete two-way coupling is currently available for horizontally uniform flows,
+for which they vanish. For such a flow under rotation the momentum equation reduces to
+``\partial_t \boldsymbol{u}^L + f \hat{\boldsymbol{z}} \times \boldsymbol{u}^L = \partial_t \boldsymbol{p}``,
+the inertial oscillation of [Hasselmann1970](@citet) that is the subject of the example
+"Inertial oscillations driven by growing waves".
+
+`PseudomomentumVelocities` is a different, diagnostic closure, ``\boldsymbol{u}^L = \boldsymbol{p}``,
+in which waves Doppler-shift and refract themselves.
+
 ## Refraction
 
 Current gradients bend rays through

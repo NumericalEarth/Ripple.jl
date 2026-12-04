@@ -12,6 +12,8 @@ figures and movies on these pages are the output of the code that is shown.
 5. [Growth of waves under a steady wind](@ref): wind input, whitecapping, and nonlinear interactions in a single column.
 6. [The garden sprinkler effect](@ref): a numerical artifact of spectral models, and its alleviation.
 7. [Waves under a translating hurricane](@ref): wind input from an analytical hurricane.
+8. [Inertial oscillations driven by growing waves](@ref): two-way coupling of waves and a
+   Lagrangian-mean current through the pseudomomentum, and conservation of the coupled energy.
 
 To run an example, instantiate the documentation environment and include the script:
 
