@@ -3,9 +3,10 @@
 #####
 #####     ∂t N = - ∇ₓ ⋅ (c N) - (1/κ) ∂κ (κ κ̇ N) - ∂φ (φ̇ N)
 #####
-##### Physical transport uses Oceananigans' advection schemes: each spectral bin is a tracer that is
+##### Physical transport uses Oceananigans' advective fluxes: each spectral bin is a tracer that is
 ##### advected by the velocity c = (cᵍ + k ⋅ ∂κU) k̂ + U, where cᵍ is the intrinsic group speed and U is
 ##### the Doppler velocity. Spectral transport, or refraction, uses fifth-order WENO reconstruction.
+##### A positivity-preserving flux limiter keeps N ≥ 0 without breaking conservation.
 #####
 
 """
@@ -168,9 +169,22 @@ end
     return ifelse(interior_face, φ̇, zero(φ̇))
 end
 
-@inline refraction_tendency(i, j, m, n, spectral_grid, ::Nothing, N) = 0
+#####
+##### Face fluxes
+#####
+##### Each spectral cell exchanges wave action with its neighbors through eight faces: two in each of x, y, κ, and φ.
+##### Each face flux is computed identically by the two cells that share the face, so transport conserves
+##### wave action exactly. The fluxes are returned along with the inverse measure of the cell, so that
+##### the tendency due to the fluxes through the faces f⁻ and f⁺ in one direction is -(F⁺ - F⁻) * measure⁻¹.
+#####
 
-@inline function refraction_tendency(i, j, m, n, spectral_grid, D, N)
+# Fluxes of wave action through the faces of the spectral cell (m, n) in κ and φ
+@inline function refraction_fluxes(i, j, m, n, spectral_grid, ::Nothing, N)
+    FT = eltype(N)
+    return zero(FT), zero(FT), zero(FT), zero(FT), one(FT), one(FT)
+end
+
+@inline function refraction_fluxes(i, j, m, n, spectral_grid, D, N)
     @inbounds begin
         cosφ = D.cosφᶜ[n]
         sinφ = D.sinφᶜ[n]
@@ -180,20 +194,16 @@ end
 
     κκ̇⁺ = κ_face_flux_velocity(D, spectral_grid, i, j, m, cosφ, sinφ)
     κκ̇⁻ = κ_face_flux_velocity(D, spectral_grid, i, j, m - 1, cosφ, sinφ)
-    κ_flux⁺ = κκ̇⁺ * κ_face_action(N, i, j, m, n, κκ̇⁺)
-    κ_flux⁻ = κκ̇⁻ * κ_face_action(N, i, j, m - 1, n, κκ̇⁻)
+    Fκ⁺ = κκ̇⁺ * κ_face_action(N, i, j, m, n, κκ̇⁺)
+    Fκ⁻ = κκ̇⁻ * κ_face_action(N, i, j, m - 1, n, κκ̇⁻)
 
     φ̇⁺ = φ_face_velocity(D, i, j, m, n)
     φ̇⁻ = φ_face_velocity(D, i, j, m, n - 1)
-    φ_flux⁺ = φ̇⁺ * φ_face_action(N, i, j, m, n, φ̇⁺, D.periodic_φ)
-    φ_flux⁻ = φ̇⁻ * φ_face_action(N, i, j, m, n - 1, φ̇⁻, D.periodic_φ)
+    Fφ⁺ = φ̇⁺ * φ_face_action(N, i, j, m, n, φ̇⁺, D.periodic_φ)
+    Fφ⁻ = φ̇⁻ * φ_face_action(N, i, j, m, n - 1, φ̇⁻, D.periodic_φ)
 
-    return -(κ_flux⁺ - κ_flux⁻) / half_Δκ² - (φ_flux⁺ - φ_flux⁻) / Δφ
+    return Fκ⁻, Fκ⁺, Fφ⁻, Fφ⁺, 1 / half_Δκ², 1 / Δφ
 end
-
-#####
-##### Tendency kernel
-#####
 
 @inline bin_direction(grid::PolarSpectralGrid, m, n) = @inbounds (grid.κ[m], cos(grid.φ[n]), sin(grid.φ[n]))
 
@@ -203,23 +213,129 @@ end
     return κ, kx / κ, ky / κ
 end
 
-@kernel function _compute_tendency!(G, N, grid, spectral_grid, advection, group_velocity, doppler, refraction,
-                                    sources, source_state, fields, di, dj)
-    i, j, m, n = @index(Global, NTuple)
-
+# Fluxes of wave action through the faces of the physical cell (i, j) in x and y
+@inline function physical_fluxes(i, j, m, n, grid, spectral_grid, advection, group_velocity, doppler, N, di, dj)
     κ, cosφ, sinφ = bin_direction(spectral_grid, m, n)
     u = BinVelocity{1}(group_velocity.x, doppler, κ, cosφ, sinφ, m, n, di, dj)
     v = BinVelocity{2}(group_velocity.y, doppler, κ, cosφ, sinφ, m, n, di, dj)
-    velocities = (; u, v, w = ZeroField(eltype(grid)))
     c = SpectralBin(N, m, n)
     k = size(grid, 3)
 
-    transport = -div_Uc(i, j, k, grid, advection, velocities, c)
-    refraction_term = refraction_tendency(i, j, m, n, spectral_grid, refraction, N)
-    source = bin_source_tendency(sources, source_state, fields, i, j, m, n)
+    Fx⁻ = _advective_tracer_flux_x(i, j, k, grid, advection, u, c)
+    Fx⁺ = _advective_tracer_flux_x(i + 1, j, k, grid, advection, u, c)
+    Fy⁻ = _advective_tracer_flux_y(i, j, k, grid, advection, v, c)
+    Fy⁺ = _advective_tracer_flux_y(i, j + 1, k, grid, advection, v, c)
 
-    @inbounds G[i, j, 1, m, n] = transport + refraction_term + source
+    return Fx⁻, Fx⁺, Fy⁻, Fy⁺, V⁻¹ᶜᶜᶜ(i, j, k, grid)
 end
 
-@inline bin_source_tendency(::Nothing, state, fields, i, j, m, n) = 0
-@inline bin_source_tendency(sources, state, fields, i, j, m, n) = source_tendency(sources, state, fields, i, j, m, n)
+#####
+##### Source terms, split into an explicit part and a damping rate λ that may be treated implicitly
+#####
+
+# Without `damping_rate` storage, the damping is explicit: S = P - λ N
+@inline explicit_source(::Nothing, P, λ, N) = P - λ * N
+@inline explicit_source(damping_rate, P, λ, N) = P
+
+@inline store_damping_rate!(::Nothing, λ, i, j, m, n) = nothing
+@inline store_damping_rate!(damping_rate, λ, i, j, m, n) = @inbounds damping_rate[i, j, 1, m, n] = λ
+
+@inline function bin_source(sources, state, fields, damping_rate, N, i, j, m, n)
+    P, λ = source_split(sources, state, fields, i, j, m, n)
+    store_damping_rate!(damping_rate, λ, i, j, m, n)
+    return @inbounds explicit_source(damping_rate, P, λ, N[i, j, 1, m, n])
+end
+
+@inline bin_source(::Nothing, state, fields, damping_rate, N, i, j, m, n) = zero(eltype(N))
+
+#####
+##### Positivity-preserving flux limiter
+#####
+##### A forward Euler step N + Δt G with the face fluxes F and source S keeps N ≥ 0 if no cell loses more
+##### wave action than it holds. The outflow rate Q of a cell is the sum of the fluxes that leave it,
+##### divided by its measure, plus the sink -min(S, 0). Every flux that leaves a cell, and its sink, are scaled by
+#####
+#####     r = min(1, N / (Δt Q)) ,
+#####
+##### so that the cell loses at most N. Fluxes are scaled by the r of the cell that they leave, which is the
+##### same for both cells that share a face, so the limited transport conserves wave action exactly.
+##### Gains are not limited. SSP-RK3 is a convex combination of forward Euler steps, so it preserves
+##### positivity too. See Zalesak (1979) and Hu, Adams and Shu (2013).
+#####
+
+@inline outflow(F⁻, F⁺) = max(F⁺, zero(F⁺)) - min(F⁻, zero(F⁻))
+
+@inline limited_flux(F, r⁻, r⁺) = F * ifelse(F >= 0, r⁻, r⁺)
+
+@inline limiter_value(::Nothing, i, j, m, n) = 1
+@inline limiter_value(r, i, j, m, n) = @inbounds r[i, j, 1, m, n]
+
+@kernel function _compute_limiter!(r, G, N, Δt, grid, spectral_grid, advection, group_velocity, doppler, refraction,
+                                   sources, source_state, fields, damping_rate, di, dj)
+    i, j, m, n = @index(Global, NTuple)
+
+    Fx⁻, Fx⁺, Fy⁻, Fy⁺, V⁻¹ = physical_fluxes(i, j, m, n, grid, spectral_grid, advection, group_velocity, doppler, N, di, dj)
+    Fκ⁻, Fκ⁺, Fφ⁻, Fφ⁺, κ_measure⁻¹, φ_measure⁻¹ = refraction_fluxes(i, j, m, n, spectral_grid, refraction, N)
+    S = bin_source(sources, source_state, fields, damping_rate, N, i, j, m, n)
+
+    Q = (outflow(Fx⁻, Fx⁺) + outflow(Fy⁻, Fy⁺)) * V⁻¹ +
+        outflow(Fκ⁻, Fκ⁺) * κ_measure⁻¹ +
+        outflow(Fφ⁻, Fφ⁺) * φ_measure⁻¹ -
+        min(S, zero(S))
+
+    FT = eltype(N)
+    @inbounds Nᵢⱼ = N[i, j, 1, m, n]
+    loss = Δt * Q
+
+    # A margin of a few round-off errors ensures that N + Δt G ≥ 0 in floating point arithmetic
+    margin = 1 - 16 * eps(FT)
+    limited_fraction = margin * max(Nᵢⱼ, zero(FT)) / max(loss, floatmin(FT))
+
+    @inbounds begin
+        r[i, j, 1, m, n] = ifelse(loss > Nᵢⱼ, limited_fraction, one(FT))
+        G[i, j, 1, m, n] = S # stored for the tendency kernel
+    end
+end
+
+# With a limiter, the source was stored in G by `_compute_limiter!`
+@inline tendency_source(::Nothing, G, sources, state, fields, damping_rate, N, i, j, m, n) =
+    bin_source(sources, state, fields, damping_rate, N, i, j, m, n)
+
+@inline tendency_source(r, G, sources, state, fields, damping_rate, N, i, j, m, n) = @inbounds G[i, j, 1, m, n]
+
+#####
+##### Tendency kernel
+#####
+
+@kernel function _compute_tendency!(G, N, r, grid, spectral_grid, advection, group_velocity, doppler, refraction,
+                                    sources, source_state, fields, damping_rate, di, dj)
+    i, j, m, n = @index(Global, NTuple)
+
+    Fx⁻, Fx⁺, Fy⁻, Fy⁺, V⁻¹ = physical_fluxes(i, j, m, n, grid, spectral_grid, advection, group_velocity, doppler, N, di, dj)
+    Fκ⁻, Fκ⁺, Fφ⁻, Fφ⁺, κ_measure⁻¹, φ_measure⁻¹ = refraction_fluxes(i, j, m, n, spectral_grid, refraction, N)
+    S = tendency_source(r, G, sources, source_state, fields, damping_rate, N, i, j, m, n)
+
+    Nκ = size(N, 4)
+    Nφ = size(N, 5)
+    periodic_φ = periodic_directions(refraction)
+    m⁻ = clamped_index(m - 1, Nκ)
+    m⁺ = clamped_index(m + 1, Nκ)
+    n⁻ = direction_index(n - 1, Nφ, periodic_φ)
+    n⁺ = direction_index(n + 1, Nφ, periodic_φ)
+
+    r₀ = limiter_value(r, i, j, m, n)
+
+    transport = (limited_flux(Fx⁺, r₀, limiter_value(r, i + di, j, m, n)) -
+                 limited_flux(Fx⁻, limiter_value(r, i - di, j, m, n), r₀) +
+                 limited_flux(Fy⁺, r₀, limiter_value(r, i, j + dj, m, n)) -
+                 limited_flux(Fy⁻, limiter_value(r, i, j - dj, m, n), r₀)) * V⁻¹ +
+                (limited_flux(Fκ⁺, r₀, limiter_value(r, i, j, m⁺, n)) -
+                 limited_flux(Fκ⁻, limiter_value(r, i, j, m⁻, n), r₀)) * κ_measure⁻¹ +
+                (limited_flux(Fφ⁺, r₀, limiter_value(r, i, j, m, n⁺)) -
+                 limited_flux(Fφ⁻, limiter_value(r, i, j, m, n⁻), r₀)) * φ_measure⁻¹
+
+    @inbounds G[i, j, 1, m, n] = ifelse(S < 0, r₀ * S, S) - transport
+end
+
+@inline periodic_directions(::Nothing) = true
+@inline periodic_directions(D) = D.periodic_φ

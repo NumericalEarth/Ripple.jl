@@ -268,15 +268,28 @@ One kernel computes the tendency of every cell ``(i, j, m, n)``, as the sum of
 3. *Sources*: each source term returns a production and a damping rate, ``S = P - \lambda N``.
 
 Because transport and refraction are in flux form, they conserve the total action exactly.
+The tendency kernel is therefore written in terms of face fluxes, which are also used by the positivity limiter.
 
 ### Time stepping
 
 `time_step!(model, Δt)` advances the wave action with `:ForwardEuler`, `:AB2` (second-order Adams-Bashforth),
 `:RK3` (the third-order strong-stability-preserving Runge-Kutta scheme of Shu and Osher), or
 `:SemiImplicitEuler`, which treats the damping rate ``\lambda`` of the sources implicitly.
-Every stage clips the wave action to be nonnegative, which does not conserve action
-where the advection scheme undershoots. The clock advances once per time step, so time-dependent
-sources are evaluated at the beginning of the step.
+The clock advances through the stage times, so that time-dependent sources are evaluated at
+``t^n`` for the Euler and Adams-Bashforth steppers and at ``t^n``, ``t^n + Δt``, and ``t^n + Δt/2``
+for the three stages of `:RK3`.
+
+### Positivity
+
+High-order reconstructions undershoot near sharp gradients, and explicit sinks overshoot when ``Δt λ > 1``,
+both of which can make the wave action negative. `:ForwardEuler`, `:SemiImplicitEuler`, and `:RK3`
+limit the fluxes and sinks so that the wave action stays nonnegative while transport conserves action exactly.
+A first kernel computes the rate ``Q`` at which each cell loses action through the faces that it drains and its
+sink, and the fraction ``r = \min(1, N / Δt Q)`` of the outflow that the cell can afford in a forward Euler step.
+A second kernel computes the tendency with every flux scaled by the ``r`` of the cell that it drains, which is
+the same for both cells that share the face [Zalesak1979](@citet). The limiter leaves positive, smooth solutions
+unchanged, and `:RK3` is positivity-preserving because its stages are convex combinations of forward Euler steps.
+`:AB2` is conservative but not positivity-preserving.
 
 ### Limitations
 
