@@ -399,7 +399,7 @@
         coupling = waves.coupling
         N⁻ = deepcopy(waves.action)
 
-        Δz = Array(zspacings(ocean_grid, Center())[:])
+        Δz = zspacings(Oceananigans.Architectures.on_architecture(CPU(), ocean_grid), Center())[:]
         column(field) = Array(interior(field, 1, 1, :))
         kinetic_energy() = sum((column(u) .^ 2 .+ column(v) .^ 2) ./ 2 .* Δz)
         work_density() = sum((column(u) .* column(∂t_pu) .+ column(v) .* column(∂t_pv)) .* Δz)
@@ -412,7 +412,7 @@
         work = 0.0
         energies = Float64[]
         for _ in 1:round(Int, 2days / Δt)
-            copyto!(N⁻.data, waves.action.data)
+            copyto!(parent(N⁻.data), parent(waves.action.data))
             time_step!(waves, Δt)
             compute_pseudomomentum_tendency!(∂t_pu, ∂t_pv, waves.action, N⁻, Δt, coupling.depth, coupling.qtransform)
             work_before = work_density()

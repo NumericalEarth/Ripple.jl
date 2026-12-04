@@ -255,12 +255,17 @@ several times the exchange when ``\Delta \kappa`` is comparable to the width of 
 end and changes the wave energy without any exchange with the current, at a rate that does not converge with resolution.
 In a swell crossing an eddy (the setup of the example "Two-way coupling of waves and an eddy", run for 30 minutes),
 a smooth spectrum that lies inside ``0.02 ≤ \kappa ≤ 0.2`` rad m⁻¹ conserves the coupled energy to 7.3 % of the
-exchange with 32² cells, 24 × 24 spectral cells and ``\Delta t = 30`` s, and to 0.93 % when all four are refined by a factor of two.
+exchange with 32² cells, 24 × 24 spectral cells and ``\Delta t = 30`` s, to 0.93 % when all four are refined by a factor of two, and to 0.69 % when they are refined by a factor of four.
+The last refinement gains little, which is consistent with a floor set by the action at the lower end of the grid,
+about 0.3 % of its peak value, as for the JONSWAP tail below; this floor was not tested separately.
 A JONSWAP spectrum with ``T_p = 8`` s truncated at ``\kappa = 0.15`` rad m⁻¹ conserves it only to 10--20 % however
-fine the grids. On ``0.02 ≤ \kappa ≤ 0.4`` rad m⁻¹ the error drops to 2--5 %, but it does not converge with ``\Delta x``,
-``\Delta t`` or ``\Delta \kappa``. Its source is not isolated. The likely causes are the truncated ``f^{-5}`` tail, where refraction
-rates grow like ``\kappa^2``, and the discontinuous peak width of the JONSWAP form. The splitting of the wave and current
-steps contributes a first-order error in ``\Delta t`` that is small, about 0.2 % of the exchange with ``\Delta t = 30`` s.
+fine the grids, because its ``f^{-5}`` tail is cut where refraction rates, which grow like ``\kappa^2``, still act on
+appreciable action. The error is set by the action at the end of the grid, so it decreases as the grid extends:
+with 96 cells and ``\Delta t = 30`` s, it is 2.5 % for ``\kappa ≤ 0.4`` and 0.6 % for ``\kappa ≤ 0.8`` rad m⁻¹. Once the grid extends to
+``\kappa = 0.8`` with geometric spacing, the error converges with resolution: 3.4 % with 48 cells and 0.10 % with 96.
+Two alternatives do not help. Letting action leave through the ends of the grid removes 13--55 % of the exchanged energy
+from the waves. Smoothing the jump in the JONSWAP peak width from 0.07 to 0.09 changes the error by less than 1 % of itself.
+The splitting of the wave and current steps contributes a first-order error in ``\Delta t`` that is small, about 0.2 % of the exchange with ``\Delta t = 30`` s.
 
 `PseudomomentumVelocities` is a different, diagnostic closure, ``\boldsymbol{u}^L = \boldsymbol{p}``,
 in which waves Doppler-shift and refract themselves.

@@ -173,14 +173,15 @@ using Oceananigans.Architectures: on_architecture
         κₚ = (2π / 8)^2 / 9.81
         smooth_spectrum(x, y, kx, ky) = exp(-(hypot(kx, ky) - κₚ)^2 / (2 * (κₚ / 5)^2) + 8 * (cos(atan(ky, kx)) - 1))
 
-        function coupled_eddy(Nx, Δt, Nκ; stop_time=20minutes, feedback=true, Nφ=24)
+        function coupled_eddy(Nx, Δt, Nκ; stop_time=20minutes, feedback=true, Nφ=24,
+                              κ=range(0.02, 0.2, length=Nκ), spectrum=smooth_spectrum)
             L, H, Nz = 20kilometers, 50, 8
             z = [-H * (1 - k / Nz)^2 for k in 0:Nz]
             ocean_grid = RectilinearGrid(arch; size=(Nx, Nx, Nz), halo=(3, 3, 3), x=(0, L), y=(0, L), z,
                                          topology=(Periodic, Periodic, Bounded))
             wave_grid = RectilinearGrid(arch; size=(Nx, Nx), halo=(3, 3), x=(0, L), y=(0, L),
                                         topology=(Periodic, Periodic, Flat))
-            spectral_grid = PolarWaveVectorGrid(arch; κ=range(0.02, 0.2, length=Nκ), φ=range(-π, π, length=Nφ+1)[1:Nφ])
+            spectral_grid = PolarWaveVectorGrid(arch; κ, φ=range(-π, π, length=Nφ+1)[1:Nφ])
 
             forcing = CraikLeibovichForcing(ocean_grid)
             ocean = NonhydrostaticModel(ocean_grid; advection=Centered(), forcing=momentum_forcing(forcing))
@@ -192,7 +193,7 @@ using Oceananigans.Architectures: on_architecture
             u, v, w = ocean.velocities
             waves = SpectralWaveModel(wave_grid, spectral_grid; velocities=PrescribedVelocities(u, v),
                                       horizontal_advection=Centered(), timestepper=:RK3)
-            set!(waves, N=smooth_spectrum)
+            set!(waves, N=spectrum)
 
             N⁻ = deepcopy(waves.action)
             KE = Field(Integral((u^2 + v^2 + w^2) / 2))
@@ -222,5 +223,15 @@ using Oceananigans.Architectures: on_architecture
         @test drift(fine) < drift(coarse) / 3
         @test drift(fine) < 0.03
         @test all(isfinite, host(fine.ocean.velocities.w))
+
+        # A JONSWAP spectrum has an f⁻⁵ tail: the wavenumber grid must extend far beyond the peak,
+        # and resolve the peak, for the drift to converge
+        jonswap = JONSWAPSpectrum(Hs=2, Tp=8, direction=0, spread=deg2rad(20))
+        geometric_κ(Nκ) = [0.02 * 40^((m - 1) / (Nκ - 1)) for m in 1:Nκ] # from 0.02 to 0.8
+        coarse = coupled_eddy(32, 30, 48; Nφ=48, κ=geometric_κ(48), spectrum=jonswap)
+        fine = coupled_eddy(32, 30, 96; Nφ=48, κ=geometric_κ(96), spectrum=jonswap)
+        @info "Relative energy drift of the coupled eddy with JONSWAP swell" coarse=drift(coarse) fine=drift(fine)
+        @test drift(fine) < drift(coarse) / 4
+        @test drift(fine) < 0.01
     end
 end
