@@ -112,12 +112,10 @@ end
 @inline along_wave_strain(D, i, j, m, cosφ, sinφ) =
     @inbounds cosφ^2 * D.∂xUx[i, j, m] + cosφ * sinφ * (D.∂xUy[i, j, m] + D.∂yUx[i, j, m]) + sinφ^2 * D.∂yUy[i, j, m]
 
-# κ κ̇ = -κ² k̂ ⋅ ∇U ⋅ k̂ at the wavenumber face between the cells m and m+1
-@inline function κ_face_flux_velocity(D, spectral_grid, i, j, m, cosφ, sinφ)
+# κ κ̇ = -κ² k̂ ⋅ ∇U ⋅ k̂ at the wavenumber face between the cells m and m+1, from the strains of the two cells
+@inline function κ_face_flux_velocity(spectral_grid, m, strain⁻, strain⁺)
     Nκ = length(spectral_grid.κ)
-    m⁻ = clamped_index(m, Nκ)
-    m⁺ = clamped_index(m + 1, Nκ)
-    strain = (along_wave_strain(D, i, j, m⁻, cosφ, sinφ) + along_wave_strain(D, i, j, m⁺, cosφ, sinφ)) / 2
+    strain = (strain⁻ + strain⁺) / 2
     @inbounds κᶠ = spectral_grid.κ_faces[m + 1]
     interior_face = (m >= 1) & (m < Nκ)
     return ifelse(interior_face, -κᶠ^2 * strain, zero(strain))
@@ -156,8 +154,14 @@ end
         half_Δκ² = (spectral_grid.κ_faces[m + 1]^2 - spectral_grid.κ_faces[m]^2) / 2
     end
 
-    κκ̇⁺ = κ_face_flux_velocity(D, spectral_grid, i, j, m, cosφ, sinφ)
-    κκ̇⁻ = κ_face_flux_velocity(D, spectral_grid, i, j, m - 1, cosφ, sinφ)
+    # The strain of the cells m - 1, m, and m + 1 is shared by the two wavenumber faces
+    Nκ = length(spectral_grid.κ)
+    strain⁻ = along_wave_strain(D, i, j, clamped_index(m - 1, Nκ), cosφ, sinφ)
+    strain₀ = along_wave_strain(D, i, j, m, cosφ, sinφ)
+    strain⁺ = along_wave_strain(D, i, j, clamped_index(m + 1, Nκ), cosφ, sinφ)
+
+    κκ̇⁺ = κ_face_flux_velocity(spectral_grid, m, strain₀, strain⁺)
+    κκ̇⁻ = κ_face_flux_velocity(spectral_grid, m - 1, strain⁻, strain₀)
     Fκ⁺ = κκ̇⁺ * κ_face_action(N, i, j, m, n, κκ̇⁺, D.κ_weno)
     Fκ⁻ = κκ̇⁻ * κ_face_action(N, i, j, m - 1, n, κκ̇⁻, D.κ_weno)
 
@@ -223,7 +227,9 @@ end
 #####
 ##### so that the cell loses at most N. Fluxes are scaled by the r of the cell that they leave, which is the
 ##### same for both cells that share a face, so the limited transport conserves wave action exactly.
-##### Gains are not limited. SSP-RK3 is a convex combination of forward Euler steps, so it preserves
+##### Gains are not limited. The first kernel also computes the unlimited tendency, which is final when no
+##### cell needs limiting, as is usual for smooth spectra; otherwise a second kernel computes the limited tendency.
+##### SSP-RK3 is a convex combination of forward Euler steps, so it preserves
 ##### positivity too. See Zalesak (1979) and Hu, Adams and Shu (2013).
 #####
 
@@ -255,17 +261,14 @@ end
     margin = 1 - 16 * eps(FT)
     limited_fraction = margin * max(Nᵢⱼ, zero(FT)) / max(loss, floatmin(FT))
 
+    # The unlimited tendency, which is final if no cell needs limiting
+    transport = (Fx⁺ - Fx⁻ + Fy⁺ - Fy⁻) * V⁻¹ + (Fκ⁺ - Fκ⁻) * κ_measure⁻¹ + (Fφ⁺ - Fφ⁻) * φ_measure⁻¹
+
     @inbounds begin
         r[i, j, 1, m, n] = ifelse(loss > Nᵢⱼ, limited_fraction, one(FT))
-        G[i, j, 1, m, n] = S # stored for the tendency kernel
+        G[i, j, 1, m, n] = S - transport
     end
 end
-
-# With a limiter, the source was stored in G by `_compute_limiter!`
-@inline tendency_source(::Nothing, G, sources, state, fields, damping_rate, N, i, j, m, n) =
-    bin_source(sources, state, fields, damping_rate, N, i, j, m, n)
-
-@inline tendency_source(r, G, sources, state, fields, damping_rate, N, i, j, m, n) = @inbounds G[i, j, 1, m, n]
 
 #####
 ##### Tendency kernel
@@ -277,7 +280,7 @@ end
 
     Fx⁻, Fx⁺, Fy⁻, Fy⁺, V⁻¹ = physical_fluxes(i, j, m, n, grid, spectral_grid, advection, group_velocity, doppler, N, di, dj)
     Fκ⁻, Fκ⁺, Fφ⁻, Fφ⁺, κ_measure⁻¹, φ_measure⁻¹ = refraction_fluxes(i, j, m, n, spectral_grid, refraction, N)
-    S = tendency_source(r, G, sources, source_state, fields, damping_rate, N, i, j, m, n)
+    S = bin_source(sources, source_state, fields, damping_rate, N, i, j, m, n)
 
     Nκ = size(N, 4)
     Nφ = size(N, 5)

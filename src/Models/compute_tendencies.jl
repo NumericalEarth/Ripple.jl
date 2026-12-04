@@ -27,10 +27,13 @@ function compute_tendencies!(model::SpectralWaveModel; Δt=nothing, limiter=noth
                            refraction_velocities(model.coupling, model.spectral_advection),
                            model.sources, model.source_state, fields, data_or_nothing(damping_rate), di, dj)
 
-    compute_limiter!(limiter, G, N, Δt, transport_arguments)
+    limiting = compute_limiter!(limiter, G, N, Δt, transport_arguments)
 
-    launch!(architecture(grid), grid, size(N), _compute_tendency!,
-            G.data, N.data, data_or_nothing(limiter), transport_arguments...)
+    # `_compute_limiter!` has computed the unlimited tendency
+    if limiting
+        launch!(architecture(grid), grid, size(N), _compute_tendency!,
+                G.data, N.data, data_or_nothing(limiter), transport_arguments...)
+    end
 
     return nothing
 end
@@ -38,13 +41,15 @@ end
 data_or_nothing(::Nothing) = nothing
 data_or_nothing(field) = field.data
 
-compute_limiter!(::Nothing, G, N, Δt, transport_arguments) = nothing
+# Return whether the tendency must be computed with limited fluxes
+compute_limiter!(::Nothing, G, N, Δt, transport_arguments) = true
 
 function compute_limiter!(r, G, N, Δt, transport_arguments)
     grid = N.grid
     launch!(architecture(grid), grid, size(N), _compute_limiter!, r.data, G.data, N.data, Δt, transport_arguments...)
-    fill_halo_regions!(r)
-    return nothing
+    limiting = minimum(interior(r)) < 1
+    limiting && fill_halo_regions!(r)
+    return limiting
 end
 
 # Only the pseudomomentum of the waves evolves with the wave action
