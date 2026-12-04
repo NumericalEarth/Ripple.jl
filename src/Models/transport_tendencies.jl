@@ -192,6 +192,51 @@ end
 end
 
 #####
+##### Upwind fluxes through Bounded horizontal boundaries
+#####
+
+# Oceananigans' advection schemes interpolate the wave action symmetrically across a boundary face,
+# which, with halos that mirror the interior, carries the interior wave action into the domain where
+# the velocity points inward. We replace the boundary flux with the upwind flux: wave action leaves
+# with its interior value, and enters with the value `Nᵇ` of the boundary spectrum.
+@inline upwind_flux(A, velocity, upstream_left, upstream_right) =
+    A * (max(velocity, 0) * upstream_left + min(velocity, 0) * upstream_right)
+
+@inline x_boundary_flux_correction(i, j, k, grid, topology, advection, u, c, Nᵇ) = zero(grid)
+@inline y_boundary_flux_correction(i, j, k, grid, topology, advection, v, c, Nᵇ) = zero(grid)
+
+@inline function x_boundary_flux_correction(i, j, k, grid, ::Type{Bounded}, advection, u, c, Nᵇ)
+    Nx = size(grid, 1)
+    @inbounds begin
+        west = upwind_flux(Axᶠᶜᶜ(1, j, k, grid), u[1, j, k], Nᵇ, c[1, j, k]) -
+               _advective_tracer_flux_x(1, j, k, grid, advection, u, c)
+        east = _advective_tracer_flux_x(Nx + 1, j, k, grid, advection, u, c) -
+               upwind_flux(Axᶠᶜᶜ(Nx + 1, j, k, grid), u[Nx + 1, j, k], c[Nx, j, k], Nᵇ)
+    end
+    correction = ifelse(i == 1, west, zero(west)) + ifelse(i == Nx, east, zero(east))
+    return V⁻¹ᶜᶜᶜ(i, j, k, grid) * correction
+end
+
+@inline function y_boundary_flux_correction(i, j, k, grid, ::Type{Bounded}, advection, v, c, Nᵇ)
+    Ny = size(grid, 2)
+    @inbounds begin
+        south = upwind_flux(Ayᶜᶠᶜ(i, 1, k, grid), v[i, 1, k], Nᵇ, c[i, 1, k]) -
+                _advective_tracer_flux_y(i, 1, k, grid, advection, v, c)
+        north = _advective_tracer_flux_y(i, Ny + 1, k, grid, advection, v, c) -
+                upwind_flux(Ayᶜᶠᶜ(i, Ny + 1, k, grid), v[i, Ny + 1, k], c[i, Ny, k], Nᵇ)
+    end
+    correction = ifelse(j == 1, south, zero(south)) + ifelse(j == Ny, north, zero(north))
+    return V⁻¹ᶜᶜᶜ(i, j, k, grid) * correction
+end
+
+@inline function boundary_flux_correction(i, j, k, grid, advection, velocities, c, Nᵇ)
+    return x_boundary_flux_correction(i, j, k, grid, topology(grid, 1), advection, velocities.u, c, Nᵇ) +
+           y_boundary_flux_correction(i, j, k, grid, topology(grid, 2), advection, velocities.v, c, Nᵇ)
+end
+
+@inline boundary_flux_correction(i, j, k, grid, ::Nothing, velocities, c, Nᵇ) = zero(grid)
+
+#####
 ##### Tendency kernel
 #####
 
@@ -204,7 +249,7 @@ end
 end
 
 @kernel function _compute_tendency!(G, N, grid, spectral_grid, advection, group_velocity, doppler, refraction,
-                                    sources, source_state, fields, di, dj)
+                                    sources, source_state, fields, boundary_action, di, dj)
     i, j, m, n = @index(Global, NTuple)
 
     κ, cosφ, sinφ = bin_direction(spectral_grid, m, n)
@@ -214,7 +259,9 @@ end
     c = SpectralBin(N, m, n)
     k = size(grid, 3)
 
-    transport = -div_Uc(i, j, k, grid, advection, velocities, c)
+    Nᵇ = @inbounds boundary_action[m, n]
+    transport = -div_Uc(i, j, k, grid, advection, velocities, c) +
+                boundary_flux_correction(i, j, k, grid, advection, velocities, c, Nᵇ)
     refraction_term = refraction_tendency(i, j, m, n, spectral_grid, refraction, N)
     source = bin_source_tendency(sources, source_state, fields, i, j, m, n)
 

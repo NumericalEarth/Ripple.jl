@@ -258,8 +258,9 @@ One kernel computes the tendency of every cell ``(i, j, m, n)``, as the sum of
 1. *Transport in physical space*, ``-\nabla_{\boldsymbol{x}} \cdot (\dot{\boldsymbol{x}} N)``, in flux form with the
    Oceananigans advection scheme `horizontal_advection`. Each spectral cell is advected like a tracer
    with the velocity ``\dot{\boldsymbol{x}}`` interpolated to cell faces. Any Oceananigans scheme and any
-   horizontal topology may be used; halos of bounded directions have zero gradient, so that waves
-   leave through boundaries.
+   horizontal topology may be used. Boundaries of `Bounded` directions are open: the flux through them
+   is upwind, so that waves leave with their interior action and enter with the `boundary_action`
+   of the model (zero by default).
 2. *Refraction*, in the flux form above, when the model has `velocities` and `spectral_advection = WENO()`.
    Wave action at the faces of spectral cells is reconstructed with fifth-order WENO, and with first-order
    upwinding near the ends of the wavenumber coordinate, through which there is no flux.

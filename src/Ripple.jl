@@ -60,7 +60,8 @@ using Printf: @sprintf
 
 using Oceananigans: Oceananigans, AbstractModel
 using Oceananigans.AbstractOperations: KernelFunctionOperation, @at
-using Oceananigans.Advection: WENO, FluxFormAdvection, div_Uc, materialize_advection
+using Oceananigans.Advection: WENO, FluxFormAdvection, div_Uc, materialize_advection,
+                              _advective_tracer_flux_x, _advective_tracer_flux_y
 using Oceananigans.Architectures: Architectures, AbstractArchitecture, CPU, architecture, on_architecture
 using Oceananigans.BoundaryConditions: BoundaryConditions, fill_halo_regions!
 using Oceananigans.Fields: Fields, AbstractField, Field, CenterField, ZeroField, interior, set!, compute!
@@ -69,7 +70,7 @@ using Oceananigans.Grids: Grids, AbstractGrid, RectilinearGrid, Center, Face, Pe
                           xnode, ynode, znodes, minimum_xspacing, minimum_yspacing,
                           column_depthᶜᶜᵃ
 using Oceananigans.OutputWriters: OutputWriters
-using Oceananigans.Operators: Δxᶜᶜᶜ, Δyᶜᶜᶜ, Δxᶠᶜᶜ, Δyᶜᶠᶜ
+using Oceananigans.Operators: Δxᶜᶜᶜ, Δyᶜᶜᶜ, Δxᶠᶜᶜ, Δyᶜᶠᶜ, Axᶠᶜᶜ, Ayᶜᶠᶜ, V⁻¹ᶜᶜᶜ
 using Oceananigans.TimeSteppers: TimeSteppers, Clock, tick!
 using Oceananigans.Utils: launch!, prettytime
 
