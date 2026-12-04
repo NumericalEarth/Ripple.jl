@@ -8,9 +8,6 @@
 A package of wind input, dissipation, and nonlinear transfer. Compared to a [`SourceTermSet`](@ref),
 `PrecomputedSources` additionally
 
-- limits the wave-supported stress of [`PressureCorrelationInput`](@ref): before each tendency evaluation the
-  stress that the wind input exerts on the waves is integrated over the spectrum, and the wind input is reduced
-  where it exceeds a fraction of the total wind stress;
 - limits the net source term with a [`SourceLimiter`](@ref);
 - and imposes a diagnostic [`HighFrequencyTail`](@ref) after every time step.
 
@@ -48,9 +45,6 @@ with_float_type(FT, s::PrecomputedSources) =
                        with_float_type(FT, s.nonlinear), with_float_type(FT, s.limiter),
                        with_float_type(FT, s.high_frequency_tail))
 
-wind_input_state(source::PressureCorrelationInput, grid, spectral_grid, FT) = wave_stress_cap(source, grid)
-wind_input_state(source, grid, spectral_grid, FT) = source_state(source, grid, spectral_grid, FT)
-
 uses_column_scales(s::PrecomputedSources) = !(isnothing(s.limiter) && isnothing(s.high_frequency_tail))
 
 function column_scales_state(s::PrecomputedSources, grid, spectral_grid)
@@ -61,7 +55,7 @@ function column_scales_state(s::PrecomputedSources, grid, spectral_grid)
 end
 
 source_state(s::PrecomputedSources, grid, spectral_grid, FT) =
-    (wind_input = wind_input_state(s.wind_input, grid, spectral_grid, FT),
+    (wind_input = source_state(s.wind_input, grid, spectral_grid, FT),
      dissipation = source_state(s.dissipation, grid, spectral_grid, FT),
      nonlinear = source_state(s.nonlinear, grid, spectral_grid, FT),
      column_scales = column_scales_state(s, grid, spectral_grid))
@@ -70,7 +64,7 @@ function compute_source_state!(state, s::PrecomputedSources, fields)
     compute_source_state!(state.wind_input, s.wind_input, fields)
     compute_source_state!(state.dissipation, s.dissipation, fields)
     compute_source_state!(state.nonlinear, s.nonlinear, fields)
-    isnothing(state.column_scales) || compute_column_scales!(state.column_scales, s.wind_input, fields)
+    isnothing(state.column_scales) || compute_column_scales!(state.column_scales, s.wind_input, state.wind_input, fields)
     return nothing
 end
 

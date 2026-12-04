@@ -181,7 +181,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
     @testset "PressureCorrelationInput" begin
         spectral_grid = frequency_grid(Nf=12, Nφ=12, minimum_frequency=0.06, ratio=1.15)
         cpu_grid = cpu(spectral_grid)
-        wind_input = PressureCorrelationInput(wind=15, direction=π / 6)
+        wind_input = PressureCorrelationInput(wind=15, direction=π / 6, drag=BulkWindDrag())
         model = source_model(wind_input, spectral_grid, 1e-3)
         s = model.sources
 
@@ -209,21 +209,41 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         @test source_split(s, model, 1, 1, 12, 2)[1] > 0
         @test source_split(s, model, 1, 1, 12, 8)[1] == 0
 
-        # Inside PrecomputedSources, growth is reduced so that the stress on the waves, ρ_w ∫∫ k S d²k,
-        # is at most 0.4 of the wind stress ρ_a u★²
-        model = source_model(wind_input, spectral_grid, 50)
-        capped = source_model(PrecomputedSources(; wind_input), spectral_grid, 50)
-        weights = host(spectral_cell_measures(spectral_grid))
-        τ = [1025 * cpu_grid.κ[m] * janssen_rate(cpu_grid.κ[m], cpu_grid.φ[n]) * 50 * weights[m, n] .* (cos(cpu_grid.φ[n]), sin(cpu_grid.φ[n]))
-             for m in 1:12, n in 1:12]
-        wave_stress = sum(first, τ) * cos(π / 6) + sum(last, τ) * sin(π / 6)
-        wind_stress = 1.225 * 15^2 * (0.8 + 0.065 * 15) * 1e-3
-        @test wave_stress > 0.4 * wind_stress
-        capped_production, _ = source_split(capped.sources, capped, 1, 1, 9, 2)
-        @test capped_production ≈ source_split(s, model, 1, 1, 9, 2)[1] * 0.4 * wind_stress / wave_stress
+        # The growth rate is within a factor of two of the empirical relation of Plant (1982),
+        # γ = 0.04 (u★ / c)² σ for the energy of waves aligned with the wind, for 5 < c / u★ < 20
+        u★ = 0.5
+        z₀ = 0.0095 * u★^2 / g
+        for c in (5u★, 10u★, 20u★)
+            κ = g / c^2
+            rate = Ripple.pressure_correlation_growth_rate(wind_input, κ, 0.0, u★, z₀, 0.0)
+            plant = 0.04 * (u★ / c)^2 * sqrt(g * κ)
+            @test 1/2 < rate / plant < 2
+        end
 
-        calm = source_model(PrecomputedSources(; wind_input), spectral_grid, 1e-9)
-        @test source_split(calm.sources, calm, 1, 1, 9, 2)[1] ≈ janssen_rate(cpu_grid.κ[9], cpu_grid.φ[2]) * 1e-9
+        # With the sea-state-dependent roughness of Janssen (1991), u★ and z₀ satisfy the logarithmic profile
+        # U₁₀ = (u★ / ϰ) log(10 / z₀), with the Charnock roughness z₀ = 0.0095 u★² / g on a calm sea,
+        # which gives a drag coefficient of about 1.5 × 10⁻³ at 15 m s⁻¹ (Wu 1982: 1.8 × 10⁻³)
+        roughness_input = PressureCorrelationInput(wind=15, direction=π / 6)
+        function roughness_state(N)
+            model = source_model(roughness_input, spectral_grid, N)
+            state = Ripple.source_state(roughness_input, model.grid, model.spectral_grid, Float64)
+            fields = Ripple.wave_fields(model)
+            Ripple.compute_source_state!(state, roughness_input, fields)
+            τʷ = host(state.wave_stress)[1]
+            Ripple.compute_source_state!(state, roughness_input, fields)
+            return host(state.friction_velocity)[1], host(state.roughness_length)[1], τʷ
+        end
+
+        u★, z₀, _ = roughness_state(1e-9)
+        @test z₀ ≈ 0.0095 * u★^2 / g rtol=1e-6
+        @test 15 ≈ u★ / 0.4 * log(10 / z₀) rtol=1e-6
+        @test 1.3e-3 < (u★ / 15)^2 < 1.7e-3
+
+        # Young seas support a large wave stress τʷ, which roughens the surface: z₀ = 0.0095 u★² / g / √(1 - τʷ / u★²)
+        u★, z₀, τʷ = roughness_state(1)
+        @test 0.1 < τʷ / u★^2 < 1
+        @test z₀ ≈ 0.0095 * u★^2 / g / sqrt(1 - τʷ / u★^2) rtol=1e-4
+        @test 15 ≈ u★ / 0.4 * log(10 / z₀) rtol=1e-6
 
         # Winds provide both speed and direction
         hurricane = HollandHurricaneWind(center=(0.5, -40e3), vmax=40, rmax=40e3, radius=400e3)
@@ -359,7 +379,7 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
         U = 20
         spectral_grid = frequency_grid(Nf=36, Nφ=12)
         cpu_grid = cpu(spectral_grid)
-        wind_input = PressureCorrelationInput(wind=U)
+        wind_input = PressureCorrelationInput(wind=U, drag=BulkWindDrag())
         nonlinear = DiscreteInteractionApproximation()
         spectrum = JONSWAPSpectrum(Hs=0.5, Tp=4)
 
@@ -401,9 +421,9 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
 
     @testset "Duration-limited growth" begin
         # A single column with the source terms of WAM cycle 4 (ST3 in WAVEWATCH III)
-        function grow(U, Δt, duration)
+        function grow(U, Δt, duration; drag=WaveSupportedRoughness())
             spectral_grid = frequency_grid(Nf=36, Nφ=24, minimum_frequency=0.03)
-            sources = PrecomputedSources(wind_input = PressureCorrelationInput(wind=U),
+            sources = PrecomputedSources(wind_input = PressureCorrelationInput(wind=U; drag),
                                          dissipation = MeanSpectrumWhitecapping(),
                                          nonlinear = DiscreteInteractionApproximation())
             model = source_model(sources, spectral_grid, JONSWAPSpectrum(Hs=0.1, Tp=2.5, spread=0.5);
@@ -421,11 +441,20 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
             return 4 * sqrt(5.2e-7 * χ^0.9) * U^2 / g
         end
 
-        # Growth follows the empirical relation from short to long time steps and in hurricane-force winds
-        for (U, Δt) in ((15, 60), (15, 600), (40, 600))
-            Hs = grow(U, Δt, 12hours)
+        # Growth follows the empirical relation from short to long time steps, and in hurricane-force winds
+        # with a drag coefficient that saturates (the sea-state-dependent roughness of Janssen (1991) overestimates
+        # the drag in hurricane-force winds, and with it the growth)
+        for (U, Δt, drag) in ((15, 60, WaveSupportedRoughness()), (15, 600, WaveSupportedRoughness()), (40, 600, BulkWindDrag(:capped)))
+            Hs = grow(U, Δt, 12hours; drag)
             @test isfinite(Hs)
             @test Hs ≈ kahma_calkoen_height(U, 12hours) rtol=0.3
         end
+
+        # A fully developed sea in moderate winds is close to that of Pierson and Moskowitz (1964), Hs = 0.0246 U²
+        @test grow(15, 600, 72hours) ≈ 0.0246 * 15^2 rtol=0.1
+
+        # In strong winds the drag coefficient increases, and WAM cycle 4 physics, which scales with u★, saturates
+        # well above the Pierson-Moskowitz height for U₁₀
+        @test_broken grow(30, 600, 96hours) ≈ 0.0246 * 30^2 rtol=0.1
     end
 end

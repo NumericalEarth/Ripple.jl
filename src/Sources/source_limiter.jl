@@ -61,14 +61,14 @@ with_float_type(FT, t::HighFrequencyTail) =
 
 column_scales_state(grid) = (friction_velocity = zeroth_moment_state(grid), mean_frequency = zeroth_moment_state(grid))
 
-function compute_column_scales!(scales, wind_input, fields)
+function compute_column_scales!(scales, wind_input, wind_state, fields)
     grid = fields.grid
     launch!(architecture(grid), grid, size(scales.friction_velocity), _compute_column_scales!,
-            scales.friction_velocity, scales.mean_frequency, wind_input, fields)
+            scales.friction_velocity, scales.mean_frequency, wind_input, wind_state, fields)
     return nothing
 end
 
-@kernel function _compute_column_scales!(u★, f̄, wind_input, fields)
+@kernel function _compute_column_scales!(u★, f̄, wind_input, wind_state, fields)
     i, j = @index(Global, NTuple)
     N = fields.action
     spectral_grid = fields.spectral_grid
@@ -86,8 +86,7 @@ end
         ∫Ef += E * f
     end
 
-    U₁₀, _ = wind_speed_and_direction(wind_input.wind, wind_input.direction, fields, i, j)
-    @inbounds u★[i, j] = friction_velocity(wind_input.drag, U₁₀)
+    @inbounds u★[i, j] = first(friction_velocity_and_roughness(wind_input, wind_state, fields, i, j))
     @inbounds f̄[i, j] = ifelse(∫E > 0, ∫Ef / max(∫E, eps(FT)), zero(FT))
 end
 

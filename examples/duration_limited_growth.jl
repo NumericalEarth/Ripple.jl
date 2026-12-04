@@ -33,9 +33,9 @@ spectral_grid = FrequencyDirectionGrid(; frequency, φ=range(-π, π, length=Nφ
 
 # ## Source terms
 #
-# The wind blows at 15 m s⁻¹ in the ``+x`` direction. `PrecomputedSources` packages the three source
-# terms, limits the stress that the wind exerts on the waves to a fraction of the total wind stress,
-# limits the rate at which the source terms change the spectrum, and imposes an ``f^{-5}`` tail
+# The wind blows at 15 m s⁻¹ in the ``+x`` direction. The roughness of the sea surface, and with it the
+# friction velocity of the wind, increases with the stress supported by young waves [Janssen1991](@cite).
+# `PrecomputedSources` packages the three source terms, limits the rate at which the source terms change the spectrum, and imposes an ``f^{-5}`` tail
 # at high frequencies. All coefficients take the values used by WAVEWATCH III with WAM cycle 4 physics.
 
 wind_speed = 15 # m s⁻¹
@@ -115,9 +115,8 @@ nothing #hide
 # ![](duration_limited_growth.png)
 #
 # The waves follow the empirical growth law for about a day, and reach the height of a fully developed
-# sea after about 24 hours. They then continue to grow slowly, overshooting the Pierson-Moskowitz height by
-# 20-30% after two days. WAM cycle 4 reduces this overshoot with a roughness length that depends on the
-# wave-supported stress, which Ripple replaces with a cap on the wave-supported stress.
+# sea after about two days. They then continue to grow slowly: the height is about 10% above that of
+# Pierson and Moskowitz after three days, and 15% above after a week.
 #
 # The spectrum of wave action in the direction of the wind shows the peak
 # moving to lower frequencies as the waves grow.
