@@ -50,7 +50,7 @@ end
 ##### SpectralWaveModel
 #####
 
-struct SpectralWaveModel{TS, A, G, SG, C, D, W, FT, N, HA, SA, CG, B, S, SS, CO, PS, BA} <: AbstractModel{TS, A}
+struct SpectralWaveModel{TS, A, G, SG, C, D, W, FT, N, HA, SA, CG, B, S, SS, CO, PS, BA, TF} <: AbstractModel{TS, A}
     architecture :: A
     grid :: G
     spectral_grid :: SG
@@ -70,6 +70,7 @@ struct SpectralWaveModel{TS, A, G, SG, C, D, W, FT, N, HA, SA, CG, B, S, SS, CO,
     propagation_smoothing :: PS
     timestepper :: TS
     boundary_action :: BA
+    transport_fluxes :: TF
 end
 
 """
@@ -185,11 +186,13 @@ function SpectralWaveModel(grid::AbstractGrid, spectral_grid::AbstractSpectralGr
     boundary_action = materialize_boundary_action(boundary_action, arch, spectral_grid, FT)
 
     wet = wet_mask(depth, grid)
+    refraction = spectral_refraction(coupling, bathymetry, spectral_advection)
+    fluxes = transport_fluxes(grid, spectral_grid, horizontal_advection, refraction, FT)
 
     model = SpectralWaveModel(arch, grid, spectral_grid, clock, depth, wet, g, action, tendencies,
                               horizontal_advection, spectral_advection,
                               group_velocity, bathymetry, sources, state, coupling,
-                              propagation_smoothing, timestepper, boundary_action)
+                              propagation_smoothing, timestepper, boundary_action, fluxes)
 
     update_coupling!(model)
 
