@@ -225,7 +225,7 @@
         terms = Ripple.spectral_courant_terms(model)
         @test any(term -> term isa Ripple.BathymetricRefraction, terms)
 
-        bathymetry = Oceananigans.Architectures.on_architecture(CPU(), model.bathymetry)
+        bathymetry = Ripple.adapt(Array, model.bathymetry)
         cpu_grid = Oceananigans.Architectures.on_architecture(CPU(), spectral_grid)
         x = Array(xnodes(grid, Center()))
         g = model.gravitational_acceleration

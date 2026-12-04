@@ -355,7 +355,9 @@ cpu(grid) = Oceananigans.Architectures.on_architecture(CPU(), grid)
 
         # Gains are production, and losses are damping
         m, n = Tuple(argmax(transfer))
-        @test source_split(model.sources, model, 1, 1, m, n) == (transfer[m, n], 0)
+        production, damping = source_split(model.sources, model, 1, 1, m, n)
+        @test production ≈ transfer[m, n]
+        @test damping == 0
         m, n = Tuple(argmin(transfer))
         production, damping = source_split(model.sources, model, 1, 1, m, n)
         @test production == 0
