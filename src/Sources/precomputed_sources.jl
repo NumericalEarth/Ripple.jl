@@ -18,7 +18,7 @@ PrecomputedSources(; wind_input=nothing, dissipation=nothing, nonlinear=nothing)
 with_float_type(FT, s::PrecomputedSources) =
     PrecomputedSources(with_float_type(FT, s.wind_input), with_float_type(FT, s.dissipation), with_float_type(FT, s.nonlinear))
 
-wind_input_state(source::PressureCorrelationInput, grid, spectral_grid, FT) = wave_stress_cap(source, grid)
+wind_input_state(source::PressureCorrelationInput, grid, spectral_grid, FT) = wave_stress_cap(source, grid, spectral_grid, FT)
 wind_input_state(source, grid, spectral_grid, FT) = source_state(source, grid, spectral_grid, FT)
 
 source_state(s::PrecomputedSources, grid, spectral_grid, FT) =

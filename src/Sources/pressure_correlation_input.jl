@@ -107,28 +107,66 @@ end
 #####
 
 """
-    WaveStressCap(stress_factor)
+    WaveStressCap(stress_factor, growth_rate, directions)
 
 State for [`PressureCorrelationInput`](@ref) that holds the factor, between 0 and 1, by which the growth rate
-is multiplied at each horizontal location so that the wave-supported stress is bounded.
+is multiplied at each horizontal location so that the wave-supported stress is bounded. The uncapped
+`growth_rate` at each physical and spectral cell is computed once per tendency evaluation and shared between
+the wave-supported stress and the source term. The `directions` hold the wavenumber magnitude κ, direction φ,
+and `cos(φ)`, `sin(φ)` of each spectral cell, which are computed on the architecture of the model.
 """
-struct WaveStressCap{A}
+struct WaveStressCap{A, R, D}
     stress_factor :: A
+    growth_rate :: R
+    directions :: D
 end
 
-Adapt.adapt_structure(to, cap::WaveStressCap) = WaveStressCap(adapt(to, cap.stress_factor))
+Adapt.adapt_structure(to, cap::WaveStressCap) =
+    WaveStressCap(adapt(to, cap.stress_factor), adapt(to, cap.growth_rate), adapt(to, cap.directions))
 
-wave_stress_cap(::PressureCorrelationInput, grid) = WaveStressCap(zeroth_moment_state(grid))
-wave_stress_cap(source, grid) = nothing
+function wave_stress_cap(::PressureCorrelationInput, grid, spectral_grid, FT)
+    arch = architecture(grid)
+    Nx, Ny, _ = size(grid)
+    Nξ, Nη = coordinate_size(spectral_grid)
+    stress_factor = zeros(arch, FT, Nx, Ny)
+    growth_rate = zeros(arch, FT, Nx, Ny, Nξ, Nη)
+    directions = (κ = zeros(arch, FT, Nξ, Nη), φ = zeros(arch, FT, Nξ, Nη),
+                  cosφ = zeros(arch, FT, Nξ, Nη), sinφ = zeros(arch, FT, Nξ, Nη))
+    launch!(arch, grid, (Nξ, Nη), _compute_wave_directions!, directions, spectral_grid)
+    return WaveStressCap(stress_factor, growth_rate, directions)
+end
+
+wave_stress_cap(source, grid, spectral_grid, FT) = nothing
+
+@kernel function _compute_wave_directions!(directions, spectral_grid)
+    m, n = @index(Global, NTuple)
+    kx, ky = k_components(spectral_grid, m, n)
+    φ = atan(ky, kx)
+    @inbounds begin
+        directions.κ[m, n] = hypot(kx, ky)
+        directions.φ[m, n] = φ
+        directions.cosφ[m, n] = cos(φ)
+        directions.sinφ[m, n] = sin(φ)
+    end
+end
 
 function compute_source_state!(cap::WaveStressCap, s::PressureCorrelationInput, fields)
     grid = fields.grid
-    launch!(architecture(grid), grid, size(cap.stress_factor), _compute_wave_stress_factor!,
-            cap.stress_factor, s, fields)
+    arch = architecture(grid)
+    launch!(arch, grid, size(cap.growth_rate), _compute_growth_rate!, cap.growth_rate, s, cap.directions, fields)
+    launch!(arch, grid, size(cap.stress_factor), _compute_wave_stress_factor!,
+            cap.stress_factor, cap.growth_rate, s, cap.directions, fields)
     return nothing
 end
 
-@kernel function _compute_wave_stress_factor!(stress_factor, s, fields)
+@kernel function _compute_growth_rate!(growth_rate, s, directions, fields)
+    i, j, m, n = @index(Global, NTuple)
+    U₁₀, φʷ = wind_speed_and_direction(s.wind, s.direction, fields, i, j)
+    u★ = friction_velocity(s.drag, U₁₀)
+    @inbounds growth_rate[i, j, m, n] = pressure_correlation_growth_rate(s, directions.κ[m, n], directions.φ[m, n], u★, φʷ)
+end
+
+@kernel function _compute_wave_stress_factor!(stress_factor, growth_rate, s, directions, fields)
     i, j = @index(Global, NTuple)
     N = fields.action
     spectral_grid = fields.spectral_grid
@@ -141,15 +179,13 @@ end
 
     # Wave-supported stress: the flux of momentum ρ_w ∫∫ k S d²k into the waves
     @inbounds for n in 1:Nη, m in 1:Nξ
-        kx, ky = k_components(spectral_grid, m, n)
-        κ = hypot(kx, ky)
-        φ = atan(ky, kx)
-        rate = pressure_correlation_growth_rate(s, κ, φ, u★, φʷ)
+        κ = directions.κ[m, n]
+        rate = growth_rate[i, j, m, n]
         Nᵢⱼ = max(N[i, j, m, n], zero(eltype(N)))
         momentum_flux = s.water_density * κ * rate * Nᵢⱼ * spectral_cell_measure(spectral_grid, m, n)
         momentum_flux = ifelse(κ > 0, momentum_flux, zero(momentum_flux))
-        τˣ += momentum_flux * cos(φ)
-        τʸ += momentum_flux * sin(φ)
+        τˣ += momentum_flux * directions.cosφ[m, n]
+        τʸ += momentum_flux * directions.sinφ[m, n]
     end
 
     wave_stress = max(τˣ * cos(φʷ) + τʸ * sin(φʷ), zero(τˣ))
@@ -159,6 +195,6 @@ end
 end
 
 @inline function source_split(s::PressureCorrelationInput, cap::WaveStressCap, fields, i, j, m, n)
-    rate = pressure_correlation_growth_rate(s, fields, i, j, m, n)
+    @inbounds rate = cap.growth_rate[i, j, m, n]
     return @inbounds growth_split(rate * cap.stress_factor[i, j], fields.action[i, j, m, n])
 end
