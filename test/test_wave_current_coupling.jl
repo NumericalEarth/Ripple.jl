@@ -399,7 +399,7 @@
         coupling = waves.coupling
         N⁻ = deepcopy(waves.action)
 
-        Δz = Array(zspacings(ocean_grid, Center())[:])
+        Δz = diff(z)
         column(field) = Array(interior(field, 1, 1, :))
         kinetic_energy() = sum((column(u) .^ 2 .+ column(v) .^ 2) ./ 2 .* Δz)
         work_density() = sum((column(u) .* column(∂t_pu) .+ column(v) .* column(∂t_pv)) .* Δz)

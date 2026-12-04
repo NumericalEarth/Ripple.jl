@@ -356,7 +356,7 @@ end
     tendency = S - transport
 
     @inbounds begin
-        r[i, j, 1, m, n] = ifelse(loss > Nᵢⱼ, limited_fraction, one(FT))
+        r[i, j, 1, m, n] = ifelse(loss > available, limited_fraction, one(FT))
         G[i, j, 1, m, n] = ifelse(is_wet(wet, i, j), tendency, zero(tendency))
     end
 end
