@@ -18,6 +18,7 @@ examples = [
     "Dispersion of a wave packet" => "wave_packet_dispersion",
     "Refraction by a sheared current" => "refraction_by_shear",
     "Swell crossing an ocean eddy" => "vortex_refraction",
+    "Swell refracting over a submerged shoal" => "shoal_refraction",
     "Growth of waves under a steady wind" => "duration_limited_growth",
     "The garden sprinkler effect" => "garden_sprinkler",
     "Waves under a translating hurricane" => "translating_hurricane",

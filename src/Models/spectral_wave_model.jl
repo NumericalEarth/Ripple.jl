@@ -147,7 +147,7 @@ function SpectralWaveModel(grid::AbstractGrid, spectral_grid::AbstractSpectralGr
     coupling = WaveCurrentCoupling(velocities, grid, spectral_grid, depth)
     validate_spectral_advection(spectral_advection)
     group_velocity = group_velocity_tables(grid, spectral_grid, depth, g)
-    bathymetry = BathymetricRefraction(depth, grid, spectral_grid, spectral_advection, g)
+    bathymetry = bathymetric_refraction(depth, grid, spectral_grid, spectral_advection, g)
 
     sources = with_float_type(FT, sources)
     state = source_state(sources, grid, spectral_grid, FT)

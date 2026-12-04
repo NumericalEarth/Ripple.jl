@@ -34,10 +34,10 @@ Adapt.adapt_structure(to, b::BathymetricRefraction) =
 Base.summary(::BathymetricRefraction) = "BathymetricRefraction"
 
 # Uniform depth does not refract waves, and neither does a model without spectral advection
-BathymetricRefraction(depth, grid, spectral_grid, spectral_advection, g) = nothing
-BathymetricRefraction(depth::AbstractField, grid, spectral_grid, ::Nothing, g) = nothing
+bathymetric_refraction(depth, grid, spectral_grid, spectral_advection, g) = nothing
+bathymetric_refraction(depth::AbstractField, grid, spectral_grid, ::Nothing, g) = nothing
 
-function BathymetricRefraction(depth::AbstractField, grid, spectral_grid, spectral_advection, g)
+function bathymetric_refraction(depth::AbstractField, grid, spectral_grid, spectral_advection, g)
     spectral_grid isa PolarWaveVectorGrid ||
         throw(ArgumentError("refraction by variable depth requires a PolarWaveVectorGrid; " *
                             "use `spectral_advection = nothing` to neglect it"))

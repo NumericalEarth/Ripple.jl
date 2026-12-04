@@ -8,9 +8,10 @@ figures and movies on these pages are the output of the code that is shown.
    and the basics of running a `Simulation` and loading output.
 2. [Refraction by a sheared current](@ref): a comparison with ray theory.
 3. [Swell crossing an ocean eddy](@ref): Doppler shifting and refraction by a three-dimensional current.
-4. [Growth of waves under a steady wind](@ref): wind input, whitecapping, and nonlinear interactions in a single column.
-5. [The garden sprinkler effect](@ref): a numerical artifact of spectral models, and its alleviation.
-6. [Waves under a translating hurricane](@ref): wind input from an analytical hurricane.
+4. [Swell refracting over a submerged shoal](@ref): refraction and shoaling by bathymetry.
+5. [Growth of waves under a steady wind](@ref): wind input, whitecapping, and nonlinear interactions in a single column.
+6. [The garden sprinkler effect](@ref): a numerical artifact of spectral models, and its alleviation.
+7. [Waves under a translating hurricane](@ref): wind input from an analytical hurricane.
 
 To run an example, instantiate the documentation environment and include the script:
 
