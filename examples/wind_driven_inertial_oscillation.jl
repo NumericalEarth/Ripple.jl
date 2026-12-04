@@ -114,7 +114,7 @@ function couple!(sim)
     time_step!(ocean, sim.Δt)
     work = diagnostics.work[end] + sim.Δt * (work_before + work_density()) / 2
     update_coupling!(waves)
-    copyto!(N⁻.data, waves.action.data)
+    copyto!(N⁻, waves.action)
 
     push!(diagnostics.time, time(sim))
     push!(diagnostics.wave_energy, total_deep_water_energy(waves.action; gravitational_acceleration=g))

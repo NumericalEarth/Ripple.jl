@@ -412,7 +412,7 @@
         work = 0.0
         energies = Float64[]
         for _ in 1:round(Int, 2days / Δt)
-            copyto!(N⁻.data, waves.action.data)
+            copyto!(N⁻, waves.action)
             time_step!(waves, Δt)
             compute_pseudomomentum_tendency!(∂t_pu, ∂t_pv, waves.action, N⁻, Δt, coupling.depth, coupling.qtransform)
             work_before = work_density()
