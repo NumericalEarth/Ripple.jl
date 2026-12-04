@@ -24,6 +24,11 @@
         @test abs(cy) < 1e-12
     end
 
+    @testset "Periodic direction indices" begin
+        # The direction stencils wrap periodic indices without integer division
+        @test all(Ripple.nearby_periodic_index(i, N) == mod1(i, N) for N in 1:8 for i in (1 - 3N):4N)
+    end
+
     @testset "Tendency of a sine wave with $(nameof(typeof(advection)))" for (advection, order) in ((WENO(), 5), (Centered(order=4), 4), (UpwindBiased(order=3), 3))
         # ∂t N = -cᵍ ∂x N for each spectral bin
         function tendency_error(Nx)

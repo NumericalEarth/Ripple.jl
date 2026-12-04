@@ -125,7 +125,12 @@ end
                                        N[i, j, 1, clamped_index(m + 3, Nκ), n], velocity, has_stencil)
 end
 
-@inline direction_index(n, Nφ, periodic) = ifelse(periodic, periodic_index(n, Nφ), clamped_index(n, Nφ))
+# Equivalent to `periodic_index(i, N)` for -3N < i <= 4N, which includes the WENO stencils of all direction faces,
+# but without the integer division of `mod1`, which is slow on GPUs
+@inline wrap_once(i, N) = ifelse(i < 1, i + N, ifelse(i > N, i - N, i))
+@inline nearby_periodic_index(i, N) = wrap_once(wrap_once(wrap_once(i, N), N), N)
+
+@inline direction_index(n, Nφ, periodic) = ifelse(periodic, nearby_periodic_index(n, Nφ), clamped_index(n, Nφ))
 
 # Wave action at the direction face between the cells n and n+1
 @inline function φ_face_action(N, i, j, m, n, velocity, periodic)
@@ -203,7 +208,7 @@ end
     return κ, kx / κ, ky / κ
 end
 
-@kernel function _compute_tendency!(G, N, grid, spectral_grid, advection, group_velocity, doppler, refraction,
+@kernel function _compute_tendency!(G, λ, N, grid, spectral_grid, advection, group_velocity, doppler, refraction,
                                     sources, source_state, fields, di, dj)
     i, j, m, n = @index(Global, NTuple)
 
@@ -216,10 +221,19 @@ end
 
     transport = -div_Uc(i, j, k, grid, advection, velocities, c)
     refraction_term = refraction_tendency(i, j, m, n, spectral_grid, refraction, N)
-    source = bin_source_tendency(sources, source_state, fields, i, j, m, n)
+    source, damping_rate = bin_source_tendency_and_damping_rate(sources, source_state, fields, i, j, m, n)
 
     @inbounds G[i, j, 1, m, n] = transport + refraction_term + source
+    store_damping_rate!(λ, i, j, m, n, damping_rate)
 end
 
-@inline bin_source_tendency(::Nothing, state, fields, i, j, m, n) = 0
-@inline bin_source_tendency(sources, state, fields, i, j, m, n) = source_tendency(sources, state, fields, i, j, m, n)
+# The source tendency P - λ N and the damping rate λ, which the semi-implicit time stepper treats implicitly
+@inline bin_source_tendency_and_damping_rate(::Nothing, state, fields, i, j, m, n) = 0, 0
+
+@inline function bin_source_tendency_and_damping_rate(sources, state, fields, i, j, m, n)
+    production, damping = source_split(sources, state, fields, i, j, m, n)
+    return @inbounds production - damping * fields.action[i, j, m, n], damping
+end
+
+@inline store_damping_rate!(::Nothing, i, j, m, n, damping_rate) = nothing
+@inline store_damping_rate!(λ, i, j, m, n, damping_rate) = @inbounds λ[i, j, 1, m, n] = damping_rate

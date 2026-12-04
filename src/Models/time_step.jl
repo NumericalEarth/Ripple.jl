@@ -61,14 +61,8 @@ function step_action!(model, timestepper::SSPRungeKutta3TimeStepper, Δt)
 end
 
 function step_action!(model, timestepper::SemiImplicitEulerTimeStepper, Δt)
-    grid = model.grid
     λ = timestepper.damping_rate
-    compute_tendencies!(model)
-
-    # `compute_tendencies!` has computed the source state; without sources there is no damping
-    launch!(architecture(grid), grid, size(λ), _compute_damping_rate!,
-            λ.data, model.sources, model.source_state, wave_fields(model))
-
+    compute_tendencies!(model, λ)
     launch_step!(model, _semi_implicit_euler_step!, model.tendencies.data, λ.data, Δt)
 
     return nothing

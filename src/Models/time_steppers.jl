@@ -93,11 +93,6 @@ end
     end
 end
 
-@kernel function _compute_damping_rate!(λ, sources, state, fields)
-    i, j, m, n = @index(Global, NTuple)
-    @inbounds λ[i, j, 1, m, n] = implicit_source_rate(sources, state, fields, i, j, m, n)
-end
-
 @kernel function _semi_implicit_euler_step!(N, G, λ, Δt)
     i, j, m, n = @index(Global, NTuple)
     @inbounds begin
