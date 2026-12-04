@@ -213,13 +213,59 @@ an Oceananigans `HydrostaticFreeSurfaceModel` or `NonhydrostaticModel` whose vel
 | ``\iint \sigma N d^2\boldsymbol{k}`` | [`deep_water_energy_density`](@ref), [`total_deep_water_energy`](@ref) |
 
 `compute_pseudomomentum_tendency!` evaluates ``(\boldsymbol{p}^{+} - \boldsymbol{p}^{-}) / \Delta t`` on the cells of the
-current model's grid, which can be passed to that model as a forcing `Field`. The vortex force
-``-(\nabla \times \boldsymbol{p}) \times \boldsymbol{u}^L`` and the ``p_j \partial_i u^L_j`` term are not yet
-assembled by Ripple, so complete two-way coupling is currently available for horizontally uniform flows,
-for which they vanish. For such a flow under rotation the momentum equation reduces to
-``\partial_t \boldsymbol{u}^L + f \hat{\boldsymbol{z}} \times \boldsymbol{u}^L = \partial_t \boldsymbol{p}``,
+current model's grid. For a horizontally uniform flow it is the only wave forcing, and under rotation the
+momentum equation reduces to ``\partial_t \boldsymbol{u}^L + f \hat{\boldsymbol{z}} \times \boldsymbol{u}^L = \partial_t \boldsymbol{p}``,
 the inertial oscillation of [Hasselmann1970](@citet) that is the subject of the example
 "Inertial oscillations driven by growing waves".
+
+For horizontally varying flows, [`CraikLeibovichForcing`](@ref) supplies the complete wave forcing.
+With the identity ``(\nabla \times \boldsymbol{u}^L) \times \boldsymbol{u}^L = (\boldsymbol{u}^L \cdot \nabla) \boldsymbol{u}^L - \nabla |\boldsymbol{u}^L|^2 / 2``,
+the Craik-Leibovich equation becomes
+
+```math
+\partial_t \boldsymbol{u}^L + (\boldsymbol{u}^L \cdot \nabla) \boldsymbol{u}^L + \boldsymbol{f} \times \boldsymbol{u}^L + \nabla \pi'
+= \partial_t \boldsymbol{p} + (\nabla \times \boldsymbol{p}) \times \boldsymbol{u}^L ,
+```
+
+which is the momentum equation of an Oceananigans `NonhydrostaticModel` (rigid lid, incompressible) whose velocities
+are ``\boldsymbol{u}^L``, with the forcing [`momentum_forcing`](@ref) on the right. The ``p_j \partial_i u^L_j`` term of the
+flux form is absorbed into the vortex force and the pressure ``\pi'``. [`compute_craik_leibovich_forcing!`](@ref)
+evaluates ``\partial_t \boldsymbol{p}`` and the mid-step pseudomomentum ``(\boldsymbol{p}^{+} + \boldsymbol{p}^{-}) / 2`` from
+the wave action before and after a wave step. The discretization has two exact discrete properties, which are tested:
+
+- the vortex force does no work: each of its terms is a product of a component of ``\nabla \times \boldsymbol{p}`` and a
+  velocity interpolated to the same cell edge, weighted by volume, like an energy-conserving Coriolis scheme;
+- the work ``\sum \boldsymbol{u}^L \cdot \partial_t \boldsymbol{p} \, \Delta V`` done on the current equals
+  ``\sum \boldsymbol{k} \cdot \boldsymbol{U} \, \partial_t N`` on the wave grid, because ``\boldsymbol{p}`` and ``\boldsymbol{U}``
+  use the same Q cell integrals and the interpolation of ``\partial_t \boldsymbol{p}`` to velocity points is the adjoint of the
+  interpolation of ``\boldsymbol{u}^L`` to cell centers (on uniform horizontal grids).
+
+The matching change in wave energy, ``\iint \sigma \partial_t N = -\iint \boldsymbol{k} \cdot \boldsymbol{U} \partial_t N``,
+follows in the continuum from ``\iint \Omega \{ \Omega, N \} = 0``. Discretely it holds to the order of the scheme:
+
+- with centered physical advection, the work of the group velocity on ``\boldsymbol{k} \cdot \boldsymbol{U}`` sums by parts
+  into exactly the centered gradients of ``\boldsymbol{U}`` that refract the waves, so the residual does not depend on
+  ``\Delta x`` or ``\Delta \phi``;
+- the remaining residual comes from the upwind (WENO) reconstruction of the refraction fluxes in ``\kappa``, and
+  converges at fourth order or better in ``\Delta \kappa`` for a smooth spectrum (tested in one tendency evaluation).
+
+Two conditions matter in practice. The wavenumber grid must resolve the spectral peak, since the residual is
+several times the exchange when ``\Delta \kappa`` is comparable to the width of the peak. And the wavenumber grid must
+*contain* the spectrum: its ends carry no flux, so wave action refracted towards a truncated tail piles up at the
+end and changes the wave energy without any exchange with the current, at a rate that does not converge with resolution.
+In a swell crossing an eddy (the setup of the example "Two-way coupling of waves and an eddy", run for 30 minutes),
+a smooth spectrum that lies inside ``0.02 ≤ \kappa ≤ 0.2`` rad m⁻¹ conserves the coupled energy to 7.3 % of the
+exchange with 32² cells, 24 × 24 spectral cells and ``\Delta t = 30`` s, to 0.93 % when all four are refined by a factor of two, and to 0.69 % when they are refined by a factor of four.
+The last refinement gains little, which is consistent with a floor set by the action at the lower end of the grid,
+about 0.3 % of its peak value, as for the JONSWAP tail below; this floor was not tested separately.
+A JONSWAP spectrum with ``T_p = 8`` s truncated at ``\kappa = 0.15`` rad m⁻¹ conserves it only to 10--20 % however
+fine the grids, because its ``f^{-5}`` tail is cut where refraction rates, which grow like ``\kappa^2``, still act on
+appreciable action. The error is set by the action at the end of the grid, so it decreases as the grid extends:
+with 96 cells and ``\Delta t = 30`` s, it is 2.5 % for ``\kappa ≤ 0.4`` and 0.6 % for ``\kappa ≤ 0.8`` rad m⁻¹. Once the grid extends to
+``\kappa = 0.8`` with geometric spacing, the error converges with resolution: 3.4 % with 48 cells and 0.10 % with 96.
+Two alternatives do not help. Letting action leave through the ends of the grid removes 13--55 % of the exchanged energy
+from the waves. Smoothing the jump in the JONSWAP peak width from 0.07 to 0.09 changes the error by less than 1 % of itself.
+The splitting of the wave and current steps contributes a first-order error in ``\Delta t`` that is small, about 0.2 % of the exchange with ``\Delta t = 30`` s.
 
 `PseudomomentumVelocities` is a different, diagnostic closure, ``\boldsymbol{u}^L = \boldsymbol{p}``,
 in which waves Doppler-shift and refract themselves.

@@ -13,6 +13,7 @@ include("setup.jl")
     include("test_bathymetry.jl")
     include("test_spectral_weno.jl")
     include("test_wave_current_coupling.jl")
+    include("test_craik_leibovich_forcing.jl")
     include("test_simulation.jl")
     include("test_quality.jl")
 end

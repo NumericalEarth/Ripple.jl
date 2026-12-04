@@ -14,6 +14,8 @@ figures and movies on these pages are the output of the code that is shown.
 7. [Waves under a translating hurricane](@ref): wind input from an analytical hurricane.
 8. [Inertial oscillations driven by growing waves](@ref): two-way coupling of waves and a
    Lagrangian-mean current through the pseudomomentum, and conservation of the coupled energy.
+8. [Two-way coupling of waves and an eddy](@ref): refraction of swell by an eddy, and the
+   Craik-Leibovich forcing of the eddy by the refracted swell.
 
 To run an example, instantiate the documentation environment and include the script:
 
