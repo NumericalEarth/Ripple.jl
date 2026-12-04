@@ -20,6 +20,24 @@ function materialize_horizontal_advection(advection::FluxFormAdvection, grid)
     return advection
 end
 
+# The incoming wave action at Bounded horizontal boundaries, tabulated on the spectral cells
+function materialize_boundary_action(boundary_action, arch, spectral_grid, FT)
+    cpu_spectral_grid = on_architecture(CPU(), spectral_grid)
+    Nξ, Nη = coordinate_size(cpu_spectral_grid)
+    table = [boundary_spectrum(boundary_action, k_components(cpu_spectral_grid, m, n)...) for m in 1:Nξ, n in 1:Nη]
+    all(>=(0), table) || throw(ArgumentError("boundary_action must be nonnegative"))
+    return on_architecture(arch, convert(Array{FT}, table))
+end
+
+boundary_spectrum(value::Number, kx, ky) = value
+boundary_spectrum(func, kx, ky) = func(kx, ky)
+
+# Transport and refraction are Cartesian: on curvilinear grids, rays would also turn along great circles
+validate_model_grid(::RectilinearGrid) = nothing
+validate_model_grid(grid) =
+    throw(ArgumentError("SpectralWaveModel requires a RectilinearGrid, but got a $(nameof(typeof(grid))). " *
+                        "Wave propagation on curved grids, which turns rays along great circles, is not implemented."))
+
 validate_spectral_advection(::Nothing) = nothing
 
 function validate_spectral_advection(advection)
@@ -32,29 +50,32 @@ end
 ##### SpectralWaveModel
 #####
 
-struct SpectralWaveModel{TS, A, G, SG, C, D, FT, N, HA, SA, CG, S, SS, CO, PS} <: AbstractModel{TS, A}
+struct SpectralWaveModel{TS, A, G, SG, C, D, W, FT, N, HA, SA, CG, B, S, SS, CO, PS, BA} <: AbstractModel{TS, A}
     architecture :: A
     grid :: G
     spectral_grid :: SG
     clock :: C
     depth :: D
+    wet_mask :: W
     gravitational_acceleration :: FT
     action :: N
     tendencies :: N
     horizontal_advection :: HA
     spectral_advection :: SA
     group_velocity :: CG
+    bathymetry :: B
     sources :: S
     source_state :: SS
     coupling :: CO
     propagation_smoothing :: PS
     timestepper :: TS
+    boundary_action :: BA
 end
 
 """
     SpectralWaveModel(grid, spectral_grid;
                       clock = Clock(grid),
-                      depth = InfiniteDepth(),
+                      depth = nothing,
                       gravitational_acceleration = 9.81,
                       advection = WENO(),
                       horizontal_advection = advection,
@@ -62,7 +83,8 @@ end
                       sources = nothing,
                       velocities = nothing,
                       propagation_smoothing = nothing,
-                      timestepper = :ForwardEuler)
+                      timestepper = :ForwardEuler,
+                      boundary_action = 0)
 
 Return a model for the wave action density ``N(x, y, \\boldsymbol{k}, t)`` on the product of the horizontal
 cells of `grid` and the spectral cells of `spectral_grid`, which obeys
@@ -78,18 +100,29 @@ Keyword arguments
 =================
 
 - `clock`: The model clock.
-- `depth`: The water depth that determines the intrinsic group velocity: `InfiniteDepth()`, a number,
-           a function `depth(x, y)`, or a `Field`.
+- `depth`: The water depth, which determines the dispersion relation, the refraction and shoaling of waves
+           over variable bathymetry, and the Q-transform of the `velocities`: `InfiniteDepth()`, a number,
+           a function `depth(x, y)`, a `Field`, or a grid with a vertical coordinate, such as an
+           `ImmersedBoundaryGrid` with a bottom, whose column depth is used. By default, the depth is that of
+           `grid` if it resolves the vertical, that of the grid of `velocities` otherwise, and `InfiniteDepth()`
+           if neither has a vertical coordinate. Columns of zero depth are land, which has no wave action
+           and through whose coast no action flows. `InfiniteDepth()` cannot be combined with `velocities`.
 - `gravitational_acceleration`: Gravitational acceleration in the dispersion relation.
 - `advection`: The default for both `horizontal_advection` and `spectral_advection`.
 - `horizontal_advection`: An Oceananigans advection scheme for transport in physical space,
                           or `nothing` for no propagation.
-- `spectral_advection`: `WENO(order=5)` for refraction by the gradients of `velocities`, or `nothing` for no refraction.
+- `spectral_advection`: `WENO(order=5)` for refraction by the gradients of `velocities` and of `depth`,
+                        or `nothing` for no refraction.
 - `sources`: A source term, a [`SourceTermSet`](@ref), [`PrecomputedSources`](@ref), or `nothing`.
 - `velocities`: The Lagrangian-mean velocities that Doppler-shift and refract the waves: `nothing`,
                 a `NamedTuple` or [`PrescribedVelocities`](@ref) with `u` and `v`, or [`PseudomomentumVelocities`](@ref).
 - `propagation_smoothing`: [`SpatialAveraging`](@ref) or `nothing`.
 - `timestepper`: One of `:ForwardEuler`, `:SemiImplicitEuler`, `:AB2`, or `:RK3`.
+- `boundary_action`: The wave action spectrum outside the `Bounded` horizontal boundaries of `grid`,
+                     which is carried into the domain where the transport velocity points inward:
+                     a number or a function `boundary_action(kx, ky)`. Wave action leaves the domain
+                     freely where the transport velocity points outward. The default, `0`, describes
+                     an open boundary with no incoming waves.
 
 Example
 =======
@@ -116,7 +149,7 @@ SpectralWaveModel{CPU, Float64}(time = 0 seconds, iteration = 0)
 """
 function SpectralWaveModel(grid::AbstractGrid, spectral_grid::AbstractSpectralGrid;
                            clock = Clock(grid),
-                           depth = InfiniteDepth(),
+                           depth = nothing,
                            gravitational_acceleration = default_gravitational_acceleration,
                            advection = WENO(),
                            horizontal_advection = advection,
@@ -124,32 +157,39 @@ function SpectralWaveModel(grid::AbstractGrid, spectral_grid::AbstractSpectralGr
                            sources = nothing,
                            velocities = nothing,
                            propagation_smoothing = nothing,
-                           timestepper = :ForwardEuler)
+                           timestepper = :ForwardEuler,
+                           boundary_action = 0)
 
+    validate_model_grid(grid)
     arch = architecture(grid)
     FT = eltype(grid)
     g = convert(FT, gravitational_acceleration)
 
     horizontal_advection = materialize_horizontal_advection(horizontal_advection, grid)
+    velocities = materialize_velocities(velocities)
+    depth = isnothing(depth) ? default_depth(grid, velocities) : depth
     depth = materialize_depth(depth, grid)
 
     action = WaveActionField(grid, spectral_grid)
     tendencies = WaveActionField(grid, spectral_grid)
 
-    velocities = materialize_velocities(velocities)
     coupling = WaveCurrentCoupling(velocities, grid, spectral_grid, depth)
     validate_spectral_advection(spectral_advection)
     group_velocity = group_velocity_tables(grid, spectral_grid, depth, g)
+    bathymetry = bathymetric_refraction(depth, grid, spectral_grid, spectral_advection, g)
 
     sources = with_float_type(FT, sources)
     state = source_state(sources, grid, spectral_grid, FT)
     propagation_smoothing = materialize_propagation_smoothing(propagation_smoothing, action, g)
     timestepper = TimeStepper(timestepper, action)
+    boundary_action = materialize_boundary_action(boundary_action, arch, spectral_grid, FT)
 
-    model = SpectralWaveModel(arch, grid, spectral_grid, clock, depth, g, action, tendencies,
+    wet = wet_mask(depth, grid)
+
+    model = SpectralWaveModel(arch, grid, spectral_grid, clock, depth, wet, g, action, tendencies,
                               horizontal_advection, spectral_advection,
-                              group_velocity, sources, state, coupling,
-                              propagation_smoothing, timestepper)
+                              group_velocity, bathymetry, sources, state, coupling,
+                              propagation_smoothing, timestepper, boundary_action)
 
     update_coupling!(model)
 
@@ -191,6 +231,7 @@ or a function `N(x, y, kx, ky)` of the horizontal position and the wavevector.
 """
 function Fields.set!(model::SpectralWaveModel; N)
     set!(model.action, N)
+    mask_land!(model.action, model.wet_mask, model.grid)
     TimeSteppers.reset!(model.timestepper)
     update_coupling!(model)
     return nothing

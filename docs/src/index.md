@@ -43,6 +43,6 @@ The [Examples](@ref) cover propagation, refraction by currents, growth under win
 ## Overview
 
 ```@contents
-Pages = ["notation.md", "theory.md", "model.md", "examples.md", "api_reference.md"]
+Pages = ["notation.md", "theory.md", "model.md", "examples.md"]
 Depth = 1
 ```

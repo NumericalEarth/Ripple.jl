@@ -60,10 +60,11 @@ end
 
 # Antiderivative of cosᵖ(α), from the reduction formula ∫cosᵖ = sin cosᵖ⁻¹ / p + (p-1)/p ∫cosᵖ⁻²
 @inline function cosine_power_antiderivative(α, p::Int)
+    FT = typeof(α)
     F = ifelse(iseven(p), α, sin(α))
     q = ifelse(iseven(p), 2, 3)
     while q <= p
-        F = sin(α) * cos(α)^(q - 1) / q + (q - 1) / q * F
+        F = sin(α) * cos(α)^(q - 1) / q + convert(FT, q - 1) / q * F
         q += 2
     end
     return F
@@ -93,7 +94,8 @@ end
     wind_directional_weight(spectral_grid, m, n, direction, spreading_power)
 
 Return the average of ``\\max(\\cos(φ - φ_w), 0)^p`` over the spectral cell `(m, n)`, where ``φ_w`` is the wind
-`direction` and ``p`` is the `spreading_power`. The average is exact on polar grids, for which ``p`` must be an integer.
+`direction` and ``p`` is the `spreading_power`. The average is exact on polar grids; the constructors of
+the source terms that use it require ``p`` to be an integer.
 """
 @inline function wind_directional_weight(grid::PolarSpectralGrid, m, n, direction, spreading_power)
     p = unsafe_trunc(Int, spreading_power)

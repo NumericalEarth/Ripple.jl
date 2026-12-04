@@ -44,10 +44,10 @@ export
     SourceTermSet, PrecomputedSources, source_tendency, source_split, implicit_source_rate,
     RelaxationToSpectrum,
     LinearWindInput, ExponentialWindInput, PowerLawWindInput, WaveAgeWindInput,
-    BulkWindDrag, drag_coefficient, friction_velocity, PressureCorrelationInput,
+    BulkWindDrag, drag_coefficient, friction_velocity, PressureCorrelationInput, WaveSupportedRoughness,
     WhitecappingDissipation, DepthLimitedBreaking, FrequencyDissipation, WavenumberDissipation,
     BottomFriction, IceDamping, SwellDissipation,
-    LocalSaturationDissipation, MeanSpectrumWhitecapping,
+    MeanSpectrumWhitecapping, SourceLimiter, HighFrequencyTail,
     DiscreteInteractionApproximation, SymmetricQuadruplet,
 
     # Models
@@ -61,20 +61,22 @@ using Printf: @sprintf
 
 using Oceananigans: Oceananigans, AbstractModel
 using Oceananigans.AbstractOperations: KernelFunctionOperation, @at
-using Oceananigans.Advection: WENO, FluxFormAdvection, div_Uc, materialize_advection
+using Oceananigans.Advection: WENO, FluxFormAdvection, materialize_advection,
+                              _advective_tracer_flux_x, _advective_tracer_flux_y
 using Oceananigans.Architectures: Architectures, AbstractArchitecture, CPU, architecture, on_architecture
 using Oceananigans.BoundaryConditions: BoundaryConditions, fill_halo_regions!
-using Oceananigans.Fields: Fields, AbstractField, Field, CenterField, ZeroField, interior, set!, compute!
+using Oceananigans.Fields: Fields, AbstractField, Field, CenterField, interior, set!, compute!
 using Oceananigans.Grids: Grids, AbstractGrid, RectilinearGrid, Center, Face, Periodic, Bounded, Flat,
                           topology, halo_size, required_halo_size_x, required_halo_size_y,
                           xnode, ynode, znodes, minimum_xspacing, minimum_yspacing,
                           column_depthᶜᶜᵃ
 using Oceananigans.OutputWriters: OutputWriters
 using Oceananigans.Forcings: Forcing
-using Oceananigans.Operators: Δxᶜᶜᶜ, Δyᶜᶜᶜ, Δxᶠᶜᶜ, Δyᶜᶠᶜ, Azᶠᶠᶜ, Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ, Vᶠᶠᶜ, Vᶠᶜᶠ, Vᶜᶠᶠ,
+using Oceananigans.Operators: Δxᶜᶜᶜ, Δyᶜᶜᶜ, Δxᶠᶜᶜ, Δyᶜᶠᶜ, Axᶠᶜᶜ, Ayᶜᶠᶜ, V⁻¹ᶜᶜᶜ,
+                              Azᶠᶠᶜ, Vᶠᶜᶜ, Vᶜᶠᶜ, Vᶜᶜᶠ, Vᶠᶠᶜ, Vᶠᶜᶠ, Vᶜᶠᶠ,
                               δxᶠᵃᵃ, δyᵃᶠᵃ, ∂zᶠᶜᶠ, ∂zᶜᶠᶠ, ℑxᶜᵃᵃ, ℑxᶠᵃᵃ, ℑyᵃᶜᵃ, ℑyᵃᶠᵃ, ℑzᵃᵃᶜ, ℑzᵃᵃᶠ
-using Oceananigans.TimeSteppers: TimeSteppers, Clock, tick!
-using Oceananigans.Utils: launch!, prettytime
+using Oceananigans.TimeSteppers: TimeSteppers, Clock, tick!, tick_stage!, next_time
+using Oceananigans.Utils: launch!, prettytime, time_difference_in_seconds
 
 include("utils.jl")
 include("SpectralGrids/SpectralGrids.jl")

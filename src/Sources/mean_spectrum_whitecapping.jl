@@ -17,10 +17,12 @@ with a negative `coefficient` ``C``, mean steepness ``ᾱ = E κ̄²``, surface 
 ```math
 κ̄ = \\left ( \\frac{∫∫ κ^p Ψ \\, d²k}{E} \\right )^{1/p}
 \\qquad \\text{and} \\qquad
-σ̄ = \\left ( \\frac{∫∫ σ^p Ψ \\, d²k}{E} \\right )^{1/p} ,
+σ̄ = \\left ( \\frac{∫∫ σ^{2p} Ψ \\, d²k}{E} \\right )^{1/2p} ,
 ```
 
 where ``p`` is `mean_power`, and ``δ₁``, ``δ₂`` are `linear_weight` and `quadratic_weight`.
+As in WAVEWATCH III (`ST3`), the mean frequency is weighted by ``σ^{2p}``, which is ``κ^p`` in deep water.
+The defaults are those of Bidlot et al. (2005), used by ECMWF and by WAVEWATCH III with `ST3`.
 """
 struct MeanSpectrumWhitecapping{FT} <: AbstractSourceTerm
     coefficient :: FT
@@ -70,13 +72,13 @@ end
         contribution = ifelse(κ > 0, contribution, zero(FT))
         ∫Ψ += contribution
         ∫κᵖΨ += contribution * κ^p
-        ∫σᵖΨ += contribution * σ^p
+        ∫σᵖΨ += contribution * σ^(2p)
     end
 
     @inbounds begin
         variance[i, j] = ∫Ψ
         κ̄[i, j] = ifelse(∫Ψ > 0, (∫κᵖΨ / ∫Ψ)^(1 / p), zero(FT))
-        σ̄[i, j] = ifelse(∫Ψ > 0, (∫σᵖΨ / ∫Ψ)^(1 / p), zero(FT))
+        σ̄[i, j] = ifelse(∫Ψ > 0, (∫σᵖΨ / ∫Ψ)^(1 / 2p), zero(FT))
     end
 end
 

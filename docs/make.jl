@@ -18,6 +18,7 @@ examples = [
     "Dispersion of a wave packet" => "wave_packet_dispersion",
     "Refraction by a sheared current" => "refraction_by_shear",
     "Swell crossing an ocean eddy" => "vortex_refraction",
+    "Swell refracting over a submerged shoal" => "shoal_refraction",
     "Growth of waves under a steady wind" => "duration_limited_growth",
     "The garden sprinkler effect" => "garden_sprinkler",
     "Waves under a translating hurricane" => "translating_hurricane",
@@ -49,7 +50,12 @@ pages = [
     "Theory" => "theory.md",
     "Building models" => "model.md",
     "Examples" => vcat("Overview" => "examples.md", example_pages),
-    "Library" => "api_reference.md",
+    "Library" => ["Grids and fields" => "library/grids_and_fields.md",
+                  "Diagnostics" => "library/diagnostics.md",
+                  "Initial conditions and winds" => "library/initial_conditions_and_winds.md",
+                  "Wave-current coupling" => "library/coupling.md",
+                  "Source terms" => "library/sources.md",
+                  "Models" => "library/models.md"],
     "References" => "references.md",
 ]
 

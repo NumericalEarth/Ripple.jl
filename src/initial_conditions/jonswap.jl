@@ -11,8 +11,8 @@ The frequency spectrum of surface elevation variance is
 S(f) = β H_s² T_p^{-4} f^{-5} \\exp \\left [ -\\tfrac{5}{4} (T_p f)^{-4} \\right ] γ^{\\exp [ -(T_p f - 1)² / 2 w² ]} ,
 ```
 
-with ``w = 0.07`` for ``f ≤ 1/T_p`` and ``w = 0.09`` otherwise, and the normalization ``β(γ)`` of Goda (1988)
-for which ``4 \\sqrt{∫ S \\, df} ≈ H_s``. The action density is ``N = g Ψ / σ``, where the wavenumber spectrum
+with ``w = 0.07`` for ``f ≤ 1/T_p`` and ``w = 0.09`` otherwise. The normalization ``β(γ)`` is computed
+by numerical integration so that ``4 \\sqrt{∫ S \\, df} = H_s``. The action density is ``N = g Ψ / σ``, where the wavenumber spectrum
 ``Ψ = S D \\, (∂f / ∂κ) / κ`` and ``D`` is the directional distribution.
 
 `JONSWAPSpectrum`s are functions of `(x, y, kx, ky)` that can be passed to `set!`.
@@ -24,6 +24,21 @@ struct JONSWAPSpectrum{FT}
     spread :: FT
     gamma :: FT
     gravitational_acceleration :: FT
+    normalization :: FT
+end
+
+@inline function jonswap_shape(x, γ)
+    width = ifelse(x <= 1, convert(typeof(x), 0.07), convert(typeof(x), 0.09))
+    enhancement = exp(-(x - 1)^2 / (2 * width^2))
+    return x^-5 * exp(-5 * x^-4 / 4) * γ^enhancement
+end
+
+# β such that ∫ β x⁻⁵ exp(-5/4 x⁻⁴) γ^r(x) dx = 1/16 in terms of x = Tp f, by the trapezoidal rule
+function jonswap_normalization(γ)
+    x = range(0.2, 50, length=200001)
+    values = jonswap_shape.(Float64.(x), Float64(γ))
+    integral = step(x) * (sum(values) - (first(values) + last(values)) / 2)
+    return 1 / (16 * integral)
 end
 
 function JONSWAPSpectrum(; Hs=2, Tp=8, direction=0, spread=0.35, gamma=3.3,
@@ -31,7 +46,7 @@ function JONSWAPSpectrum(; Hs=2, Tp=8, direction=0, spread=0.35, gamma=3.3,
     Hs >= 0 || throw(ArgumentError("Hs must be nonnegative"))
     validate_positive(; Tp, spread, gamma, gravitational_acceleration)
     parameters = promote(float(Hs), float(Tp), float(direction), float(spread), float(gamma),
-                         float(gravitational_acceleration))
+                         float(gravitational_acceleration), jonswap_normalization(gamma))
     return JONSWAPSpectrum(parameters...)
 end
 
@@ -43,10 +58,7 @@ function (s::JONSWAPSpectrum)(x, y, kx, ky)
 
     σ = sqrt(g * κ)
     f = σ / 2π
-    width = f * s.Tp <= 1 ? 0.07 : 0.09
-    enhancement = exp(-(f * s.Tp - 1)^2 / (2 * width^2))
-    normalization = 0.0624 * (1.094 - 0.01915 * log(γ)) / (0.230 + 0.0336 * γ - 0.185 / (1.9 + γ))
-    frequency_spectrum = normalization * s.Hs^2 / s.Tp^4 * f^-5 * exp(-1.25 * (f * s.Tp)^-4) * γ^enhancement
+    frequency_spectrum = s.normalization * s.Hs^2 * s.Tp * jonswap_shape(f * s.Tp, γ)
 
     φ = atan(ky, kx)
     Δφ = atan(sin(φ - s.direction), cos(φ - s.direction))

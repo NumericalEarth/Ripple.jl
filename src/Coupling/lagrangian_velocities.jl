@@ -61,11 +61,47 @@ function materialize_depth(depth::Number, grid)
     return convert(eltype(grid), depth)
 end
 
+# Columns of zero depth are land
 function materialize_depth(depth, grid)
     depth_field = Field(depth_location, grid)
     set!(depth_field, depth)
-    minimum(depth_field) > 0 || throw(ArgumentError("depth must be positive"))
+    minimum(depth_field) >= 0 || throw(ArgumentError("depth must be nonnegative"))
+    maximum(depth_field) > 0 || throw(ArgumentError("depth must be positive somewhere"))
     return depth_field
+end
+
+# The depth of the water column below a grid with a resolved vertical coordinate,
+# such as an `ImmersedBoundaryGrid` with a bottom
+function materialize_depth(depth_grid::AbstractGrid, grid)
+    size(depth_grid)[1:2] == size(grid)[1:2] ||
+        throw(ArgumentError("the depth grid must match the model grid in the horizontal"))
+    depth = column_depth(depth_grid)
+    depth isa Number && return materialize_depth(depth, grid)
+    Nx, Ny, _ = size(grid)
+    return materialize_depth(reshape(Array(depth), Nx, Ny, 1), grid)
+end
+
+"""
+    default_depth(grid, velocities)
+
+Return the grid that determines the water depth when the model `depth` is not given: the model `grid`
+if it resolves the vertical, the grid of the `velocities` otherwise, or `InfiniteDepth()` if neither has a
+vertical coordinate. With a single depth, the dispersion relation, the refraction by bathymetry,
+and the Q-transform are consistent.
+"""
+function default_depth(grid, velocities)
+    topology(grid, 3) === Flat || return grid
+    vertical_grid = velocities_vertical_grid(velocities)
+    isnothing(vertical_grid) && return InfiniteDepth()
+    return vertical_grid
+end
+
+velocities_vertical_grid(::Nothing) = nothing
+velocities_vertical_grid(velocities::PseudomomentumVelocities) = velocities.q_grid
+
+function velocities_vertical_grid(velocities::PrescribedVelocities)
+    isnothing(velocities.q_grid) || return velocities.q_grid
+    return velocity_grid(velocities.u)
 end
 
 # Depth as a number or an (Nx, Ny) array, for use in kernels
@@ -77,7 +113,7 @@ maximum_depth(depth::AbstractField) = maximum(depth)
 
 @kernel function _compute_column_depth!(depth, grid)
     i, j = @index(Global, NTuple)
-    @inbounds depth[i, j] = column_depthᶜᶜᵃ(i, j, 1, grid)
+    @inbounds depth[i, j] = max(column_depthᶜᶜᵃ(i, j, 1, grid), zero(eltype(depth)))
 end
 
 # The depth of the water column on `grid`: a number if uniform, and an (Nx, Ny) array otherwise.
@@ -90,8 +126,16 @@ function column_depth(grid)
     return minimum_depth == maximum_depth ? minimum_depth : depth
 end
 
-q_projection_depth(::InfiniteDepth, q_grid) = column_depth(q_grid)
-q_projection_depth(depth, q_grid) = depth_values(depth)
+# The Q-transform of land columns, whose depth is zero, uses the smallest depth of the water columns.
+# Land has no waves, so this only keeps the Doppler velocity finite next to the coast.
+q_projection_depth(depth::Number) = depth
+
+function q_projection_depth(depth::AbstractField)
+    values = depth_values(depth)
+    minimum(values) > 0 && return values
+    shallowest = minimum(d -> ifelse(d > 0, d, oftype(d, Inf)), values)
+    return max.(values, shallowest)
+end
 
 #####
 ##### Vertical grids for the Q-transform
@@ -129,11 +173,14 @@ function stretched_q_grid(grid, spectral_grid, depth; Nz=nothing, surface_spacin
     Nx, Ny, _ = size(grid)
     TX, TY, _ = topology(grid)
 
+    # Flat horizontal dimensions have no size and no coordinate
+    x = TX === Flat ? (;) : (; x = horizontal_faces(grid, 1))
+    y = TY === Flat ? (;) : (; y = horizontal_faces(grid, 2))
+    horizontal_size = (TX === Flat ? () : (Nx,))..., (TY === Flat ? () : (Ny,))...
+
     return RectilinearGrid(architecture(grid), FT;
-                           size = (Nx, Ny, Nz),
-                           x = horizontal_faces(grid, 1),
-                           y = horizontal_faces(grid, 2),
-                           z,
+                           size = (horizontal_size..., Nz),
+                           x..., y..., z,
                            topology = (TX, TY, Bounded))
 end
 
