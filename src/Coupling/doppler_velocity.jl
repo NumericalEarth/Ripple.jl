@@ -1,82 +1,48 @@
-import Oceananigans.Architectures: architecture, device, on_architecture
-import KernelAbstractions
-import KernelAbstractions: @kernel, @index
+velocity_data(u::AbstractField) = interior(u)
+velocity_data(u::AbstractArray) = u
 
-function compute_doppler_velocity!(Ux, Uy, uL, vL, depth, kappa, qtransform::QTransform)
-    Nx, Ny, Nz = size(uL)
-    size(vL) == size(uL) || throw(ArgumentError("uL and vL must have matching size"))
-    size(Ux) == (Nx, Ny, length(kappa)) || throw(ArgumentError("Ux has wrong size"))
-    size(Uy) == (Nx, Ny, length(kappa)) || throw(ArgumentError("Uy has wrong size"))
-    z = vertical_nodes(qtransform)
-    faces = vertical_faces(qtransform)
-    length(z) == Nz || throw(ArgumentError("RectilinearGrid vertical cells do not match velocity fields"))
+"""
+    compute_doppler_velocity!(Ux, Uy, u, v, depth, κ, qtransform)
 
-    arch = architecture(qtransform.grid)
-    faces_on_arch = on_architecture(arch, faces)
-    kappa_on_arch = on_architecture(arch, kappa)
-    depth_on_arch = q_depth_on_architecture(arch, depth)
-    kernel = _compute_doppler_velocity_kernel!(device(arch), (8, 8, 1), (Nx, Ny, length(kappa)))
-    kernel(Ux, Uy, uL, vL, depth_on_arch, kappa_on_arch, faces_on_arch,
-           qtransform.kernel, qtransform.cache_policy, Nz)
-    KernelAbstractions.synchronize(device(arch))
-    return Ux, Uy
+Compute the Doppler velocity ``U(x, y, κ) = ∫ u Q(z, κ) \\, dz`` from the velocity components `u`, `v`
+on the grid of `qtransform`, and store it in the `(Nx, Ny, Nκ)` arrays `Ux`, `Uy`.
+`depth` is a number or an `(Nx, Ny)` array.
+"""
+function compute_doppler_velocity!(Ux, Uy, u, v, depth, κ, qtransform::QTransform)
+    grid = qtransform.grid
+    worksize = (size(grid, 1), size(grid, 2), length(κ))
+    launch!(architecture(grid), grid, worksize, _compute_doppler_velocity!,
+            Ux, Uy, velocity_data(u), velocity_data(v), depth, κ, qtransform.z_faces, qtransform.kernel, q_cell_integral)
+    return nothing
 end
 
-function compute_doppler_velocity_derivative!(dUxdkappa, dUydkappa, uL, vL, depth, kappa, qtransform::QTransform)
-    Nx, Ny, Nz = size(uL)
-    size(vL) == size(uL) || throw(ArgumentError("uL and vL must have matching size"))
-    size(dUxdkappa) == (Nx, Ny, length(kappa)) || throw(ArgumentError("dUxdkappa has wrong size"))
-    size(dUydkappa) == (Nx, Ny, length(kappa)) || throw(ArgumentError("dUydkappa has wrong size"))
-    z = vertical_nodes(qtransform)
-    faces = vertical_faces(qtransform)
-    length(z) == Nz || throw(ArgumentError("RectilinearGrid vertical cells do not match velocity fields"))
+"""
+    compute_doppler_velocity_derivative!(∂κUx, ∂κUy, u, v, depth, κ, qtransform)
 
-    arch = architecture(qtransform.grid)
-    faces_on_arch = on_architecture(arch, faces)
-    kappa_on_arch = on_architecture(arch, kappa)
-    depth_on_arch = q_depth_on_architecture(arch, depth)
-    kernel = _compute_doppler_velocity_derivative_kernel!(device(arch), (8, 8, 1), (Nx, Ny, length(kappa)))
-    kernel(dUxdkappa, dUydkappa, uL, vL, depth_on_arch, kappa_on_arch, faces_on_arch,
-           qtransform.kernel, qtransform.cache_policy, Nz)
-    KernelAbstractions.synchronize(device(arch))
-    return dUxdkappa, dUydkappa
+Compute the derivative of the Doppler velocity with respect to ``κ``. See [`compute_doppler_velocity!`](@ref).
+"""
+function compute_doppler_velocity_derivative!(∂κUx, ∂κUy, u, v, depth, κ, qtransform::QTransform)
+    grid = qtransform.grid
+    worksize = (size(grid, 1), size(grid, 2), length(κ))
+    launch!(architecture(grid), grid, worksize, _compute_doppler_velocity!,
+            ∂κUx, ∂κUy, velocity_data(u), velocity_data(v), depth, κ, qtransform.z_faces, qtransform.kernel,
+            q_cell_integral_κ_derivative)
+    return nothing
 end
 
-@kernel function _compute_doppler_velocity_kernel!(Ux, Uy, uL, vL, depth, kappa, faces,
-                                                   qkernel, qpolicy, Nz)
+@kernel function _compute_doppler_velocity!(Ux, Uy, u, v, depth, κ, z_faces, q_kernel, cell_weight)
     i, j, m = @index(Global, NTuple)
-    d = q_depth_at(depth, i, j)
-    ax = zero(eltype(Ux))
-    ay = zero(eltype(Uy))
+    d = depth_at(i, j, depth)
+    Nz = length(z_faces) - 1
+    Uxᵢⱼₘ = zero(eltype(Ux))
+    Uyᵢⱼₘ = zero(eltype(Uy))
 
     @inbounds for k in 1:Nz
-        qΔz = q_cell_weight_kernel(qpolicy, qkernel, i, j, k, m, kappa[m], faces[k], faces[k+1], d)
-        ax += uL[i, j, k] * qΔz
-        ay += vL[i, j, k] * qΔz
+        qΔz = cell_weight(q_kernel, κ[m], z_faces[k], z_faces[k+1], d)
+        Uxᵢⱼₘ += u[i, j, k] * qΔz
+        Uyᵢⱼₘ += v[i, j, k] * qΔz
     end
 
-    @inbounds begin
-        Ux[i, j, m] = ax
-        Uy[i, j, m] = ay
-    end
-end
-
-@kernel function _compute_doppler_velocity_derivative_kernel!(dUxdkappa, dUydkappa, uL, vL,
-                                                              depth, kappa, faces,
-                                                              qkernel, qpolicy, Nz)
-    i, j, m = @index(Global, NTuple)
-    d = q_depth_at(depth, i, j)
-    ax = zero(eltype(dUxdkappa))
-    ay = zero(eltype(dUydkappa))
-
-    @inbounds for k in 1:Nz
-        dqΔz = q_cell_weight_kappa_derivative_kernel(qpolicy, qkernel, i, j, k, m, kappa[m], faces[k], faces[k+1], d)
-        ax += uL[i, j, k] * dqΔz
-        ay += vL[i, j, k] * dqΔz
-    end
-
-    @inbounds begin
-        dUxdkappa[i, j, m] = ax
-        dUydkappa[i, j, m] = ay
-    end
+    @inbounds Ux[i, j, m] = Uxᵢⱼₘ
+    @inbounds Uy[i, j, m] = Uyᵢⱼₘ
 end

@@ -1,116 +1,85 @@
+"""
+    QKernel([FT=Float64]; small_μ=1e-6)
+
+The vertical weighting kernel of Vanneste and Young (2026),
+
+```math
+Q(z, κ) = \\frac{2 κ \\cosh(2 κ (z + d))}{\\sinh(2 κ d)} ,
+```
+
+which projects the Lagrangian-mean velocity onto the Doppler velocity seen by waves with wavenumber ``κ``
+in water of depth ``d``, and which distributes pseudomomentum over depth. ``Q`` integrates to one over ``-d ≤ z ≤ 0``.
+The long-wave limit ``Q → 1 / d`` is used where ``μ = κ d`` is smaller than `small_μ`.
+"""
 struct QKernel{FT}
-    small_mu :: FT
+    small_μ :: FT
 end
 
-QKernel(::Type{FT}=Float64; small_mu=FT(1e-6)) where FT = QKernel{FT}(small_mu)
+QKernel(FT::DataType=Oceananigans.defaults.FloatType; small_μ=1e-6) = QKernel{FT}(convert(FT, small_μ))
 
-function q_value(kernel::QKernel, kappa, z, depth)
-    depth <= 0 && throw(ArgumentError("depth must be positive"))
-    mu = kappa * depth
-    abs(mu) < kernel.small_mu && return inv(depth)
+@inline regularized_μ(μ, small_μ) = ifelse(abs(μ) < small_μ, small_μ, μ)
+
+"""
+    q_value(kernel::QKernel, κ, z, depth)
+
+Return ``Q(z, κ)`` for water of `depth`.
+"""
+@inline function q_value(kernel::QKernel, κ, z, depth)
+    μ = regularized_μ(κ * depth, kernel.small_μ)
     s = (z + depth) / depth
-    b = 2mu
+    b = 2μ
     a = b * s
     ratio = (exp(a - b) + exp(-a - b)) / (1 - exp(-2b))
-    return (2mu / depth) * ratio
+    return ifelse(abs(κ * depth) < kernel.small_μ, 1 / depth, 2μ / depth * ratio)
 end
 
-function q_cdf(kernel::QKernel, kappa, z, depth)
-    depth <= 0 && throw(ArgumentError("depth must be positive"))
-    mu = kappa * depth
+# The cumulative integral of Q from the bottom, z = -depth, up to z.
+@inline function q_cumulative_integral(kernel::QKernel, κ, z, depth)
+    μ = regularized_μ(κ * depth, kernel.small_μ)
     s = clamp((z + depth) / depth, zero(depth), one(depth))
-    abs(mu) < kernel.small_mu && return s
-
-    a = 2 * mu * s
-    b = 2 * mu
-    return (exp(a - b) - exp(-a - b)) / (1 - exp(-2b))
-end
-
-function q_cell_integral(kernel::QKernel, kappa, z₁, z₂, depth)
-    zlow, zhigh = minmax(z₁, z₂)
-    return q_cdf(kernel, kappa, zhigh, depth) - q_cdf(kernel, kappa, zlow, depth)
-end
-
-function q_cdf_kappa_derivative(kernel::QKernel, kappa, z, depth)
-    depth <= 0 && throw(ArgumentError("depth must be positive"))
-    mu = kappa * depth
-    s = clamp((z + depth) / depth, zero(depth), one(depth))
-
-    if abs(mu) < kernel.small_mu
-        return depth * (4 * mu * s * (s^2 - 1) / 3)
-    end
-
-    a = exp(-2 * mu * (1 - s))
-    b = exp(-2 * mu * (1 + s))
-    e = exp(-4 * mu)
-    numerator = a - b
-    denominator = 1 - e
-    dnumerator_dmu = -2 * (1 - s) * a + 2 * (1 + s) * b
-    ddenominator_dmu = 4e
-    dF_dmu = (dnumerator_dmu * denominator - numerator * ddenominator_dmu) / denominator^2
-    return depth * dF_dmu
-end
-
-function q_cell_integral_kappa_derivative(kernel::QKernel, kappa, z₁, z₂, depth)
-    zlow, zhigh = minmax(z₁, z₂)
-    return q_cdf_kappa_derivative(kernel, kappa, zhigh, depth) -
-           q_cdf_kappa_derivative(kernel, kappa, zlow, depth)
-end
-
-@inline function _kernel_safe_mu(mu, small_mu)
-    sign = ifelse(mu < zero(mu), -one(mu), one(mu))
-    return ifelse(abs(mu) < small_mu, sign * small_mu, mu)
-end
-
-@inline function q_value_kernel(kernel::QKernel, kappa, z, depth)
-    mu = kappa * depth
-    μ = _kernel_safe_mu(mu, kernel.small_mu)
-    s = (z + depth) / depth
     b = 2μ
     a = b * s
-    ratio = (exp(a - b) + exp(-a - b)) / (one(b) - exp(-2b))
-    asymptotic = inv(depth)
-    finite_depth = (2μ / depth) * ratio
-    return ifelse(abs(mu) < kernel.small_mu, asymptotic, finite_depth)
+    finite_depth = (exp(a - b) - exp(-a - b)) / (1 - exp(-2b))
+    return ifelse(abs(κ * depth) < kernel.small_μ, s, finite_depth)
 end
 
-@inline function q_cdf_kernel(kernel::QKernel, kappa, z, depth)
-    mu = kappa * depth
-    μ = _kernel_safe_mu(mu, kernel.small_mu)
+"""
+    q_cell_integral(kernel::QKernel, κ, z₁, z₂, depth)
+
+Return the exact integral of ``Q(z, κ)`` between `z₁` and `z₂`, clipped to the water column ``-depth ≤ z ≤ 0``.
+"""
+@inline function q_cell_integral(kernel::QKernel, κ, z₁, z₂, depth)
+    z⁻ = min(z₁, z₂)
+    z⁺ = max(z₁, z₂)
+    return q_cumulative_integral(kernel, κ, z⁺, depth) - q_cumulative_integral(kernel, κ, z⁻, depth)
+end
+
+@inline function q_cumulative_integral_κ_derivative(kernel::QKernel, κ, z, depth)
+    μ₀ = κ * depth
+    μ = regularized_μ(μ₀, kernel.small_μ)
     s = clamp((z + depth) / depth, zero(depth), one(depth))
-    a = 2 * μ * s
-    b = 2μ
-    finite_depth = (exp(a - b) - exp(-a - b)) / (one(b) - exp(-2b))
-    return ifelse(abs(mu) < kernel.small_mu, s, finite_depth)
-end
+    long_wave = depth * (4 * μ₀ * s * (s^2 - 1) / 3)
 
-@inline function q_cell_integral_kernel(kernel::QKernel, kappa, z₁, z₂, depth)
-    zlow = min(z₁, z₂)
-    zhigh = max(z₁, z₂)
-    return q_cdf_kernel(kernel, kappa, zhigh, depth) -
-           q_cdf_kernel(kernel, kappa, zlow, depth)
-end
-
-@inline function q_cdf_kappa_derivative_kernel(kernel::QKernel, kappa, z, depth)
-    mu = kappa * depth
-    μ = _kernel_safe_mu(mu, kernel.small_mu)
-    s = clamp((z + depth) / depth, zero(depth), one(depth))
-    small_mu_value = depth * (4 * mu * s * (s^2 - one(s)) / 3)
-
-    a = exp(-2 * μ * (one(μ) - s))
-    b = exp(-2 * μ * (one(μ) + s))
-    e = exp(-4 * μ)
+    a = exp(-2μ * (1 - s))
+    b = exp(-2μ * (1 + s))
+    e = exp(-4μ)
     numerator = a - b
-    denominator = one(e) - e
-    dnumerator_dmu = -2 * (one(μ) - s) * a + 2 * (one(μ) + s) * b
-    ddenominator_dmu = 4e
-    finite_depth = depth * (dnumerator_dmu * denominator - numerator * ddenominator_dmu) / denominator^2
-    return ifelse(abs(mu) < kernel.small_mu, small_mu_value, finite_depth)
+    denominator = 1 - e
+    ∂μ_numerator = -2 * (1 - s) * a + 2 * (1 + s) * b
+    ∂μ_denominator = 4e
+    finite_depth = depth * (∂μ_numerator * denominator - numerator * ∂μ_denominator) / denominator^2
+
+    return ifelse(abs(μ₀) < kernel.small_μ, long_wave, finite_depth)
 end
 
-@inline function q_cell_integral_kappa_derivative_kernel(kernel::QKernel, kappa, z₁, z₂, depth)
-    zlow = min(z₁, z₂)
-    zhigh = max(z₁, z₂)
-    return q_cdf_kappa_derivative_kernel(kernel, kappa, zhigh, depth) -
-           q_cdf_kappa_derivative_kernel(kernel, kappa, zlow, depth)
+"""
+    q_cell_integral_κ_derivative(kernel::QKernel, κ, z₁, z₂, depth)
+
+Return the derivative with respect to ``κ`` of [`q_cell_integral`](@ref).
+"""
+@inline function q_cell_integral_κ_derivative(kernel::QKernel, κ, z₁, z₂, depth)
+    z⁻ = min(z₁, z₂)
+    z⁺ = max(z₁, z₂)
+    return q_cumulative_integral_κ_derivative(kernel, κ, z⁺, depth) -
+           q_cumulative_integral_κ_derivative(kernel, κ, z⁻, depth)
 end

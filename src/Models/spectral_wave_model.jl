@@ -1,232 +1,319 @@
-import Oceananigans
-import Oceananigans: AbstractModel, fields, prognostic_fields
-import Oceananigans.Architectures: architecture
-import Oceananigans.Advection: WENO
-import Oceananigans.TimeSteppers: Clock
+function validate_halo(advection, grid)
+    Hx, Hy, _ = halo_size(grid)
+    TX, TY, _ = topology(grid)
+    required_Hx = TX === Flat ? 0 : required_halo_size_x(advection)
+    required_Hy = TY === Flat ? 0 : required_halo_size_y(advection)
 
-validate_model_clock(clock::Clock) = clock
-validate_model_clock(clock) =
-    throw(ArgumentError("clock must be a Clock; got $(typeof(clock))"))
+    Hx >= required_Hx && Hy >= required_Hy ||
+        throw(ArgumentError("the grid halo $((Hx, Hy)) is too small for $(summary(advection)), " *
+                            "which requires a halo of at least $((required_Hx, required_Hy))"))
 
-canonical_model_sources(sources) = sources
-canonical_model_sources(::NoSource) = nothing
-canonical_model_sources(sources::SourceTermSet) = isempty(sources) ? nothing : sources
-
-validate_model_sources(::Nothing) = nothing
-
-function validate_model_sources(sources::SourceTermSet)
-    for source in sources
-        source isa AbstractSourceTerm ||
-            throw(ArgumentError("SourceTermSet terms must be AbstractSourceTerm instances; got $(typeof(source))"))
-    end
-
-    return sources
-end
-
-function validate_model_sources(sources)
-    sources isa AbstractSourceTerm ||
-        throw(ArgumentError("sources must be nothing or an AbstractSourceTerm; got $(typeof(sources))"))
-    return sources
-end
-
-canonical_model_coupling(coupling) = coupling
-canonical_model_coupling(::NoCurrentCoupling) = nothing
-
-validate_model_physical_grid(grid::AbstractGrid) = grid
-validate_model_physical_grid(grid) =
-    throw(ArgumentError("grid must be an Oceananigans grid; got $(typeof(grid))"))
-
-validate_model_spectral_grid(spectral_grid::AbstractSpectralGrid) = spectral_grid
-validate_model_spectral_grid(spectral_grid) =
-    throw(ArgumentError("spectral_grid must be an AbstractSpectralGrid; got $(typeof(spectral_grid))"))
-
-compatible_model_physical_grid(a, b) =
-    a === b || (horizontal_size(a) == horizontal_size(b) &&
-                vertical_size(a) == vertical_size(b) &&
-                xnodes(a) == xnodes(b) &&
-                ynodes(a) == ynodes(b) &&
-                znodes(a) == znodes(b) &&
-                xfaces(a) == xfaces(b) &&
-                yfaces(a) == yfaces(b) &&
-                zfaces(a) == zfaces(b) &&
-                OceanGrids.topology(a) == OceanGrids.topology(b))
-
-compatible_model_spectral_grid(a, b) =
-    a === b || (typeof(a) === typeof(b) &&
-                coordinate_size(a) == coordinate_size(b) &&
-                coordinate_centers(a, 1) == coordinate_centers(b, 1) &&
-                coordinate_centers(a, 2) == coordinate_centers(b, 2) &&
-                coordinate_faces(a, 1) == coordinate_faces(b, 1) &&
-                coordinate_faces(a, 2) == coordinate_faces(b, 2) &&
-                spectral_weights(a) == spectral_weights(b) &&
-                a.boundary_conditions == b.boundary_conditions)
-
-function validate_model_action(action::ProductField, grid, spectral_grid)
-    compatible_model_physical_grid(physical_grid(action), grid) ||
-        throw(ArgumentError("provided action field is not on the model physical grid"))
-    compatible_model_spectral_grid(coordinate_grid(action), spectral_grid) ||
-        throw(ArgumentError("provided action field is not on the model spectral grid"))
-    return action
-end
-
-validate_model_action(action, grid, spectral_grid) =
-    throw(ArgumentError("action must be a ProductField; got $(typeof(action))"))
-
-function validate_cwcm_coupling_cache_shape(coupling, name, cache, expected_size)
-    size(cache) == expected_size ||
-        throw(ArgumentError("CWCM current coupling $name cache has size $(size(cache)); expected $expected_size from the model grid and spectral grid"))
     return nothing
 end
 
-resolve_coupling(::Nothing, coupling, grid, spectral_grid, depth) = coupling
-function resolve_coupling(velocities, coupling, grid, spectral_grid, depth)
-    coupling === nothing ||
-        throw(ArgumentError("pass either `velocities` or `coupling`, not both"))
-    FT = promote_type(grid_float_type(grid), coordinate_float_type(spectral_grid))
-    return build_coupling(velocities, grid, spectral_grid, depth; FT)
+materialize_horizontal_advection(::Nothing, grid) = nothing
+materialize_horizontal_advection(advection, grid) = materialize_horizontal_advection(FluxFormAdvection(advection, advection, nothing), grid)
+
+function materialize_horizontal_advection(advection::FluxFormAdvection, grid)
+    advection = materialize_advection(advection, grid)
+    validate_halo(advection, grid)
+    return advection
 end
 
-validate_model_coupling(::Nothing, grid, spectral_grid) = nothing
-
-function validate_model_coupling(coupling::AbstractCWCMCurrentCoupling, grid, spectral_grid)
-    spectral_grid isa PolarWaveVectorGrid ||
-        throw(ArgumentError("CWCM current coupling requires a PolarWaveVectorGrid"))
-
-    compatible_horizontal_grid(coupling.qtransform.grid, grid) ||
-        throw(ArgumentError("CWCM Q-transform grid must match the model grid horizontally"))
-
-    spectral_kappa = collect(float.(spectral_grid.κ))
-    coupling.kappa == spectral_kappa ||
-        throw(ArgumentError("CWCM current coupling kappa does not match the model spectral grid"))
-
-    Nx, Ny = horizontal_size(grid)
-    expected_size = (Nx, Ny, length(spectral_kappa))
-    validate_cwcm_coupling_cache_shape(coupling, "Ux", coupling.Ux, expected_size)
-    validate_cwcm_coupling_cache_shape(coupling, "Uy", coupling.Uy, expected_size)
-    validate_cwcm_coupling_cache_shape(coupling, "dUxdkappa", coupling.dUxdkappa, expected_size)
-    validate_cwcm_coupling_cache_shape(coupling, "dUydkappa", coupling.dUydkappa, expected_size)
-    return coupling
+# The incoming wave action at Bounded horizontal boundaries, tabulated on the spectral cells
+function materialize_boundary_action(boundary_action, arch, spectral_grid, FT)
+    cpu_spectral_grid = on_architecture(CPU(), spectral_grid)
+    Nξ, Nη = coordinate_size(cpu_spectral_grid)
+    table = [boundary_spectrum(boundary_action, k_components(cpu_spectral_grid, m, n)...) for m in 1:Nξ, n in 1:Nη]
+    all(>=(0), table) || throw(ArgumentError("boundary_action must be nonnegative"))
+    return on_architecture(arch, convert(Array{FT}, table))
 end
 
-function validate_model_coupling(coupling, grid, spectral_grid)
-    coupling isa AbstractCurrentCoupling ||
-        throw(ArgumentError("coupling must be nothing or an AbstractCurrentCoupling; got $(typeof(coupling))"))
-    return coupling
+boundary_spectrum(value::Number, kx, ky) = value
+boundary_spectrum(func, kx, ky) = func(kx, ky)
+
+# Transport and refraction are Cartesian: on curvilinear grids, rays would also turn along great circles
+validate_model_grid(::RectilinearGrid) = nothing
+validate_model_grid(grid) =
+    throw(ArgumentError("SpectralWaveModel requires a RectilinearGrid, but got a $(nameof(typeof(grid))). " *
+                        "Wave propagation on curved grids, which turns rays along great circles, is not implemented."))
+
+validate_spectral_advection(::Nothing) = nothing
+
+function validate_spectral_advection(advection)
+    advection isa WENO && required_halo_size_x(advection) == 3 ||
+        throw(ArgumentError("spectral_advection must be WENO(order=5) or nothing"))
+    return nothing
 end
 
-supported_model_timestepper(timestepper::Symbol) =
-    timestepper === :ForwardEuler ||
-    timestepper === :SemiImplicitEuler ||
-    timestepper === :AB2 ||
-    timestepper === :RK3 ||
-    is_low_storage_rk3(timestepper)
+#####
+##### SpectralWaveModel
+#####
 
-function canonical_model_timestepper(timestepper::Symbol)
-    supported_model_timestepper(timestepper) ||
-        throw(ArgumentError("unsupported timestepper $timestepper"))
-    return timestepper
-end
-
-canonical_model_timestepper(timestepper) =
-    throw(ArgumentError("timestepper must be a Symbol; got $(typeof(timestepper))"))
-
-mutable struct SpectralWaveModel{Arch, G, SG, Depth, A, HAdv, SAdv, Sources, Coupling, GA, BCs, Tend, PrevTend, C} <: AbstractModel{Nothing, Arch}
+struct SpectralWaveModel{TS, A, G, SG, C, D, W, FT, N, HA, SA, CG, B, S, SS, CO, PS, BA, TF} <: AbstractModel{TS, A}
+    architecture :: A
     grid :: G
     spectral_grid :: SG
-    depth :: Depth
-    action :: A
-    horizontal_advection :: HAdv
-    spectral_advection :: SAdv
-    sources :: Sources
-    coupling :: Coupling
-    propagation_smoothing :: GA
-    boundary_conditions :: BCs
-    timestepper :: Symbol
-    tendencies :: Tend
-    previous_tendencies :: PrevTend
-    previous_tendencies_ready :: Bool
     clock :: C
-    intrinsic_transport_workspace :: Any  # lazy cache for the fused source-free transport kernel
+    depth :: D
+    wet_mask :: W
+    gravitational_acceleration :: FT
+    action :: N
+    tendencies :: N
+    horizontal_advection :: HA
+    spectral_advection :: SA
+    group_velocity :: CG
+    bathymetry :: B
+    sources :: S
+    source_state :: SS
+    coupling :: CO
+    propagation_smoothing :: PS
+    timestepper :: TS
+    boundary_action :: BA
+    transport_fluxes :: TF
 end
 
-# Marker sentinel so we can detect when the user did not pass `advection=...`.
-const _ADVECTION_UNSET = Base.RefValue{Any}(nothing)
+"""
+    SpectralWaveModel(grid, spectral_grid;
+                      clock = Clock(grid),
+                      depth = nothing,
+                      gravitational_acceleration = 9.81,
+                      advection = WENO(),
+                      horizontal_advection = advection,
+                      spectral_advection = advection,
+                      sources = nothing,
+                      velocities = nothing,
+                      propagation_smoothing = nothing,
+                      timestepper = :ForwardEuler,
+                      boundary_action = 0)
 
-function SpectralWaveModel(grid, spectral_grid;
-                           action=nothing,
-                           horizontal_advection=WENO(),
-                           spectral_advection=WENO(),
-                           advection=_ADVECTION_UNSET,
-                           sources=nothing,
-                           depth=InfiniteDepth(),
-                           velocities=nothing,
-                           coupling=nothing,
-                           propagation_smoothing=nothing,
-                           boundary_conditions=nothing,
-                           timestepper=:ForwardEuler,
-                           clock=Clock(time=0.0))
-    grid = validate_model_physical_grid(adapt_physical_grid(grid))
-    spectral_grid = validate_model_spectral_grid(spectral_grid)
-    depth = validate_model_depth(depth, grid)
+Return a model for the wave action density ``N(x, y, \\boldsymbol{k}, t)`` on the product of the horizontal
+cells of `grid` and the spectral cells of `spectral_grid`, which obeys
 
-    if advection !== _ADVECTION_UNSET
-        horizontal_advection = advection
-        spectral_advection = advection
-    end
+```math
+∂_t N + ∇_{\\boldsymbol{x}} ⋅ (N ∇_{\\boldsymbol{k}} Ω) - ∇_{\\boldsymbol{k}} ⋅ (N ∇_{\\boldsymbol{x}} Ω) = S ,
+```
 
-    action = action === nothing ? WaveActionField(grid, spectral_grid) :
-                                  validate_model_action(action, grid, spectral_grid)
-    sources = validate_model_sources(canonical_model_sources(sources))
-    horizontal_advection = validate_model_advection(canonical_model_advection(horizontal_advection), grid, spectral_grid)
-    spectral_advection = validate_model_spectral_advection(spectral_advection)
-    coupling = resolve_coupling(velocities, coupling, grid, spectral_grid, depth)
-    coupling = canonical_model_coupling(coupling)
-    coupling = validate_model_coupling(coupling, grid, spectral_grid)
-    timestepper = canonical_model_timestepper(timestepper)
-    clock = validate_model_clock(clock)
-    boundary_conditions = boundary_conditions === nothing ?
-                          default_wave_action_bcs(grid, spectral_grid) :
-                          validate_model_boundary_conditions(boundary_conditions, grid, spectral_grid)
+where ``Ω = σ + \\boldsymbol{k} ⋅ \\boldsymbol{U}`` is the absolute frequency, ``σ`` is the intrinsic frequency,
+``\\boldsymbol{U}`` is the Doppler velocity, and ``S`` are source terms.
 
-    if coupling isa AbstractCWCMCurrentCoupling && spectral_advection !== nothing &&
-       horizontal_advection !== nothing
-        @info "SpectralWaveModel: CWCM coupling with `spectral_advection` set; the fused refraction kernel handles physical transport, so `horizontal_advection` is ignored."
-    end
+Keyword arguments
+=================
 
-    tendencies = similar(action)
-    previous_tendencies = similar(action)
-    Arch = typeof(architecture(grid))
-    model = SpectralWaveModel{Arch, typeof(grid), typeof(spectral_grid), typeof(depth), typeof(action),
-                              typeof(horizontal_advection), typeof(spectral_advection),
-                              typeof(sources), typeof(coupling),
-                              typeof(propagation_smoothing),
-                              typeof(boundary_conditions),
-                              typeof(tendencies), typeof(previous_tendencies), typeof(clock)}(
-        grid, spectral_grid, depth, action, horizontal_advection, spectral_advection, sources, coupling,
-        propagation_smoothing, boundary_conditions,
-        timestepper, tendencies, previous_tendencies, false, clock,
-        nothing)
+- `clock`: The model clock.
+- `depth`: The water depth, which determines the dispersion relation, the refraction and shoaling of waves
+           over variable bathymetry, and the Q-transform of the `velocities`: `InfiniteDepth()`, a number,
+           a function `depth(x, y)`, a `Field`, or a grid with a vertical coordinate, such as an
+           `ImmersedBoundaryGrid` with a bottom, whose column depth is used. By default, the depth is that of
+           `grid` if it resolves the vertical, that of the grid of `velocities` otherwise, and `InfiniteDepth()`
+           if neither has a vertical coordinate. Columns of zero depth are land, which has no wave action
+           and through whose coast no action flows. `InfiniteDepth()` cannot be combined with `velocities`.
+- `gravitational_acceleration`: Gravitational acceleration in the dispersion relation.
+- `advection`: The default for both `horizontal_advection` and `spectral_advection`.
+- `horizontal_advection`: An Oceananigans advection scheme for transport in physical space,
+                          or `nothing` for no propagation.
+- `spectral_advection`: `WENO(order=5)` for refraction by the gradients of `velocities` and of `depth`,
+                        or `nothing` for no refraction.
+- `sources`: A source term, a [`SourceTermSet`](@ref), [`PrecomputedSources`](@ref), or `nothing`.
+- `velocities`: The Lagrangian-mean velocities that Doppler-shift and refract the waves: `nothing`,
+                a `NamedTuple` or [`PrescribedVelocities`](@ref) with `u` and `v`, or [`PseudomomentumVelocities`](@ref).
+- `propagation_smoothing`: [`SpatialAveraging`](@ref) or `nothing`.
+- `timestepper`: One of `:ForwardEuler`, `:SemiImplicitEuler`, `:AB2`, or `:RK3`.
+- `boundary_action`: The wave action spectrum outside the `Bounded` horizontal boundaries of `grid`,
+                     which is carried into the domain where the transport velocity points inward:
+                     a number or a function `boundary_action(kx, ky)`. Wave action leaves the domain
+                     freely where the transport velocity points outward. The default, `0`, describes
+                     an open boundary with no incoming waves.
+
+Example
+=======
+
+```jldoctest
+using Oceananigans, Ripple
+
+grid = RectilinearGrid(size=(16, 16), extent=(1000, 1000), topology=(Periodic, Periodic, Flat))
+spectral_grid = PolarWaveVectorGrid(κ=range(0.05, 0.2, length=4), φ=range(0, 2π, length=9)[1:8])
+model = SpectralWaveModel(grid, spectral_grid; timestepper=:RK3)
+
+# output
+SpectralWaveModel{CPU, Float64}(time = 0 seconds, iteration = 0)
+├── grid: 16×16×1 RectilinearGrid{Float64, Periodic, Periodic, Flat} on CPU with 3×3×0 halo
+├── spectral_grid: 4×8 PolarWaveVectorGrid{Float64, Bounded, Periodic} on CPU
+├── timestepper: SSPRungeKutta3TimeStepper
+├── depth: InfiniteDepth
+├── horizontal_advection: WENO(order=5)
+├── spectral_advection: WENO(order=5)
+├── sources: Nothing
+├── coupling: Nothing
+└── propagation_smoothing: Nothing
+```
+"""
+function SpectralWaveModel(grid::AbstractGrid, spectral_grid::AbstractSpectralGrid;
+                           clock = Clock(grid),
+                           depth = nothing,
+                           gravitational_acceleration = default_gravitational_acceleration,
+                           advection = WENO(),
+                           horizontal_advection = advection,
+                           spectral_advection = advection,
+                           sources = nothing,
+                           velocities = nothing,
+                           propagation_smoothing = nothing,
+                           timestepper = :ForwardEuler,
+                           boundary_action = 0)
+
+    validate_model_grid(grid)
+    arch = architecture(grid)
+    FT = eltype(grid)
+    g = convert(FT, gravitational_acceleration)
+
+    horizontal_advection = materialize_horizontal_advection(horizontal_advection, grid)
+    velocities = materialize_velocities(velocities)
+    depth = isnothing(depth) ? default_depth(grid, velocities) : depth
+    depth = materialize_depth(depth, grid)
+
+    action = WaveActionField(grid, spectral_grid)
+    tendencies = WaveActionField(grid, spectral_grid)
+
+    coupling = WaveCurrentCoupling(velocities, grid, spectral_grid, depth)
+    validate_spectral_advection(spectral_advection)
+    group_velocity = group_velocity_tables(grid, spectral_grid, depth, g)
+    bathymetry = bathymetric_refraction(depth, grid, spectral_grid, spectral_advection, g)
+
+    sources = with_float_type(FT, sources)
+    state = source_state(sources, grid, spectral_grid, FT)
+    propagation_smoothing = materialize_propagation_smoothing(propagation_smoothing, action, g)
+    timestepper = TimeStepper(timestepper, action)
+    boundary_action = materialize_boundary_action(boundary_action, arch, spectral_grid, FT)
+
+    wet = wet_mask(depth, grid)
+    refraction = spectral_refraction(coupling, bathymetry, spectral_advection)
+    fluxes = transport_fluxes(grid, spectral_grid, horizontal_advection, refraction, FT)
+
+    model = SpectralWaveModel(arch, grid, spectral_grid, clock, depth, wet, g, action, tendencies,
+                              horizontal_advection, spectral_advection,
+                              group_velocity, bathymetry, sources, state, coupling,
+                              propagation_smoothing, timestepper, boundary_action, fluxes)
+
     update_coupling!(model)
+
     return model
 end
 
-# Currently a passthrough — the fused refraction kernel hardcodes no-flux
-# at κ faces regardless of what the user requests, so the BC slot is
-# informational. Validate the type so we can wire kernel sensitivity to
-# user-supplied BCs in a follow-up without an API break.
-validate_model_boundary_conditions(bcs::ProductBoundaryConditions, grid, spectral_grid) = bcs
-validate_model_boundary_conditions(bcs, grid, spectral_grid) =
-    throw(ArgumentError("boundary_conditions must be a ProductBoundaryConditions; got $(typeof(bcs))"))
-
-# Validate the spectral_advection kwarg. nothing disables kinematic refraction;
-# WENO() (or another AbstractAdvectionScheme) enables the fused kernel when the
-# coupling is CWCM. Other types are rejected.
-validate_model_spectral_advection(::Nothing) = nothing
-validate_model_spectral_advection(advection::Oceananigans.Advection.AbstractAdvectionScheme) = advection
-validate_model_spectral_advection(advection) =
-    throw(ArgumentError("spectral_advection must be nothing or an Oceananigans advection scheme; got $(typeof(advection))"))
-
-fields(model::SpectralWaveModel) = (N=model.action, G=model.tendencies)
-prognostic_fields(model::SpectralWaveModel) = (N=model.action,)
+Architectures.architecture(model::SpectralWaveModel) = model.architecture
 Base.eltype(model::SpectralWaveModel) = eltype(model.action)
-architecture(model::SpectralWaveModel) = architecture(model.grid)
+
+Oceananigans.fields(model::SpectralWaveModel) = (; N = model.action)
+Oceananigans.prognostic_fields(model::SpectralWaveModel) = (; N = model.action)
+
+"""
+    wave_fields(model)
+
+Return a `NamedTuple` with the `action`, `grid`, `spectral_grid`, and `clock` of `model`,
+which is what source terms need to compute tendencies inside kernels.
+"""
+wave_fields(model::SpectralWaveModel) = (action = model.action,
+                                         grid = model.grid,
+                                         spectral_grid = model.spectral_grid,
+                                         clock = model.clock)
+
+"""
+    update_coupling!(model::SpectralWaveModel)
+
+Recompute the Doppler velocity of `model` from its velocities. Call this after changing prescribed velocities.
+"""
+function update_coupling!(model::SpectralWaveModel)
+    update_coupling!(model.coupling, model.action, model.grid, model.spectral_grid)
+    return nothing
+end
+
+"""
+    set!(model::SpectralWaveModel; N)
+
+Set the wave action of `model` to `N`, which may be a number, an array of size `(Nx, Ny, Nξ, Nη)`,
+or a function `N(x, y, kx, ky)` of the horizontal position and the wavevector.
+"""
+function Fields.set!(model::SpectralWaveModel; N)
+    set!(model.action, N)
+    mask_land!(model.action, model.wet_mask, model.grid)
+    TimeSteppers.reset!(model.timestepper)
+    update_coupling!(model)
+    return nothing
+end
+
+#####
+##### Source terms evaluated on a model, for inspection and testing
+#####
+
+function computed_source_state(source, model::SpectralWaveModel)
+    state = source_state(source, model.grid, model.spectral_grid, eltype(model))
+    compute_source_state!(state, source, wave_fields(model))
+    return state
+end
+
+# Source terms are evaluated pointwise on the CPU, with copies of the state and fields of `model`
+function host_source_arguments(source, model)
+    state = computed_source_state(source, model)
+    return adapt(Array, state), adapt(Array, wave_fields(model))
+end
+
+"""
+    source_tendency(source, model::SpectralWaveModel, i, j, m, n)
+
+Return the tendency of wave action due to `source` for the current state of `model`.
+"""
+function source_tendency(source, model::SpectralWaveModel, i, j, m, n)
+    state, fields = host_source_arguments(source, model)
+    return source_tendency(source, state, fields, i, j, m, n)
+end
+
+"""
+    source_split(source, model::SpectralWaveModel, i, j, m, n)
+
+Return the production and damping rate of `source` for the current state of `model`.
+"""
+function source_split(source, model::SpectralWaveModel, i, j, m, n)
+    state, fields = host_source_arguments(source, model)
+    return source_split(source, state, fields, i, j, m, n)
+end
+
+"""
+    implicit_source_rate(source, model::SpectralWaveModel, i, j, m, n)
+
+Return the implicitly-treated damping rate of `source` for the current state of `model`.
+"""
+function implicit_source_rate(source, model::SpectralWaveModel, i, j, m, n)
+    state, fields = host_source_arguments(source, model)
+    return implicit_source_rate(source, state, fields, i, j, m, n)
+end
+
+#####
+##### Show
+#####
+
+function Base.summary(model::SpectralWaveModel)
+    A = nameof(typeof(architecture(model)))
+    return string("SpectralWaveModel{", A, ", ", eltype(model), "}",
+                  "(time = ", prettytime(model.clock.time), ", iteration = ", model.clock.iteration, ")")
+end
+
+advection_summary(::Nothing) = "Nothing"
+advection_summary(advection::FluxFormAdvection) = advection_summary(advection.x)
+advection_summary(advection) = replace(summary(advection), r"\{.*\}" => "")
+
+function Base.show(io::IO, model::SpectralWaveModel)
+    print(io, summary(model), '\n',
+          "├── grid: ", summary(model.grid), '\n',
+          "├── spectral_grid: ", summary(model.spectral_grid), '\n',
+          "├── timestepper: ", summary(model.timestepper), '\n',
+          "├── depth: ", depth_summary(model.depth), '\n',
+          "├── horizontal_advection: ", advection_summary(model.horizontal_advection), '\n',
+          "├── spectral_advection: ", advection_summary(model.spectral_advection), '\n',
+          "├── sources: ", summary(model.sources), '\n',
+          "├── coupling: ", summary(model.coupling), '\n',
+          "└── propagation_smoothing: ", summary(model.propagation_smoothing))
+    return nothing
+end
+
+depth_summary(::InfiniteDepth) = "InfiniteDepth"
+depth_summary(depth::Number) = string(depth)
+depth_summary(depth) = summary(depth)

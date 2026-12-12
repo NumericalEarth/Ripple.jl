@@ -4,8 +4,7 @@ on:
   push:
     branches:
       - main
-    tags:
-      - '*'
+    tags: '*'
   pull_request:
   workflow_dispatch:
 
@@ -21,38 +20,29 @@ concurrency:
 jobs:
   docs:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
 
     steps:
       - uses: actions/checkout@v4
-
       - uses: julia-actions/setup-julia@v2
         with:
           version: '1.12'
-
       - uses: julia-actions/cache@v2
 
       - name: Instantiate docs
-        run: |
-          julia --color=yes --startup-file=no --project=docs -e '
-            using Pkg
-            Pkg.develop(PackageSpec(path=pwd()))
-            Pkg.instantiate()
-          '
-          julia --color=yes --startup-file=no --project=. \
-            scripts/validation/patch_oceananigans_manifest_triggers.jl docs
+        run: julia --color=yes --project=docs -e 'using Pkg; Pkg.instantiate()'
 
       - name: Build and deploy docs
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DOCUMENTER_KEY: ${{ secrets.DOCUMENTER_KEY }}
-        run: julia --color=yes --startup-file=no --project=docs docs/make.jl
+          JULIA_NUM_THREADS: 4
+        run: julia --color=yes --project=docs docs/make.jl
 
-      # Documenter's built-in `documenter/deploy` commit status is posted to
-      # the deploy_repo (RippleDocumentation), where the source SHA doesn't
-      # exist — the API call 404s and no clickable preview link appears on
-      # the PR. Post the status manually against the source repo instead.
+      # Documenter posts its `documenter/deploy` status to the repository that the documentation is deployed to,
+      # where the commits of this repository do not exist. Post a status with a link to the preview here instead.
       - name: Post documentation preview status
-        if: github.event_name == 'pull_request' && success()
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}

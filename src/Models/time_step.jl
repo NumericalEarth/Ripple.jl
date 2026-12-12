@@ -1,172 +1,80 @@
-import Oceananigans.TimeSteppers: time_step!, update_state!, tick!
-import Oceananigans.Architectures: architecture, device
-import KernelAbstractions
-import KernelAbstractions: @kernel, @index
+"""
+    time_step!(model::SpectralWaveModel, Δt; callbacks=[])
 
-function launch_product_field_update!(kernel!, reference::ProductField, args...)
-    Nx, Ny, Nxi, Neta = size(reference)
-    Hx, Hy, iz = product_field_data_indices(reference)
-    arch = architecture(reference)
-    kernel = kernel!(device(arch), (8, 8, 1, 1), (Nx, Ny, Nxi, Neta))
-    kernel(args..., Hx, Hy, iz)
-    KernelAbstractions.synchronize(device(arch))
+Step the wave action of `model` forward by `Δt`.
+"""
+function TimeSteppers.time_step!(model::SpectralWaveModel, Δt; callbacks=[])
+    Δt > 0 || throw(ArgumentError("the time step must be positive"))
+    step_action!(model, model.timestepper, convert(eltype(model), Δt))
+    apply_source_constraints!(model.sources, model.source_state, wave_fields(model))
+    apply_propagation_smoothing!(model, model.propagation_smoothing, Δt)
     return nothing
 end
 
-function add_scaled!(N::ProductField, G::ProductField, dt)
-    launch_product_field_update!(_add_scaled_kernel!, N,
-                                 flat_data(N), flat_data(G), convert(eltype(N), dt))
-    return N
+TimeSteppers.update_state!(model::SpectralWaveModel, callbacks=[]; kwargs...) = nothing
+
+function launch_step!(model, kernel!, args...)
+    grid = model.grid
+    launch!(architecture(grid), grid, size(model.action), kernel!, model.action.data, args...)
+    return nothing
 end
 
-function add_scaled_adams_bashforth2!(N::ProductField, G::ProductField, Gprevious::ProductField, dt)
-    launch_product_field_update!(_add_scaled_adams_bashforth2_kernel!, N,
-                                 flat_data(N), flat_data(G), flat_data(Gprevious),
-                                 convert(eltype(N), dt))
-    return N
+function step_action!(model, timestepper::ForwardEulerTimeStepper, Δt)
+    compute_tendencies!(model; Δt, timestepper.limiter)
+    launch_step!(model, _euler_step!, model.tendencies.data, Δt)
+    tick!(model.clock, Δt)
+    return nothing
 end
 
-function copy_field!(dest::ProductField, src::ProductField)
-    return copy_product_field!(dest, src)
-end
+function step_action!(model, timestepper::AdamsBashforth2TimeStepper, Δt)
+    G = model.tendencies
+    G⁻ = timestepper.previous_tendencies
+    compute_tendencies!(model)
 
-function add_scaled_semi_implicit!(N::ProductField, G::ProductField, dt, model)
-    Nx, Ny, Nxi, Neta = size(N)
-    damping = similar(N)
-    explicit_part = similar(N)
-    state = prepare_sources(model.sources, model)
-
-    for n in 1:Neta, m in 1:Nxi, j in 1:Ny, i in 1:Nx
-        _, λ = source_split(model.sources, state, model, i, j, m, n)
-        damping[i, j, m, n] = λ
-        explicit_part[i, j, m, n] = G[i, j, m, n] + λ * N[i, j, m, n]
-    end
-
-    launch_product_field_update!(_add_scaled_semi_implicit_finalize_kernel!, N,
-                                 flat_data(N), flat_data(explicit_part), flat_data(damping),
-                                 convert(eltype(N), dt))
-    return N
-end
-
-function combine!(dest::ProductField, a, A::ProductField, b, B::ProductField)
-    FT = eltype(dest)
-    launch_product_field_update!(_combine_kernel!, dest,
-                                 flat_data(dest), convert(FT, a), flat_data(A),
-                                 convert(FT, b), flat_data(B))
-    return dest
-end
-
-function combine_with_increment!(dest::ProductField, a, A::ProductField, b, dt, G::ProductField)
-    FT = eltype(dest)
-    launch_product_field_update!(_combine_with_increment_kernel!, dest,
-                                 flat_data(dest), convert(FT, a), flat_data(A),
-                                 convert(FT, b), convert(FT, dt), flat_data(G))
-    return dest
-end
-
-@kernel function _add_scaled_kernel!(N, G, dt, Hx, Hy, iz)
-    i, j, m, n = @index(Global, NTuple)
-    ix = i + Hx
-    jy = j + Hy
-    @inbounds begin
-        N[ix, jy, iz, m, n] = max(zero(eltype(N)), N[ix, jy, iz, m, n] + dt * G[ix, jy, iz, m, n])
-    end
-end
-
-@kernel function _add_scaled_adams_bashforth2_kernel!(N, G, Gprevious, dt, Hx, Hy, iz)
-    i, j, m, n = @index(Global, NTuple)
-    ix = i + Hx
-    jy = j + Hy
-    half = one(dt) / 2
-    @inbounds begin
-        tendency = 3 * half * G[ix, jy, iz, m, n] - half * Gprevious[ix, jy, iz, m, n]
-        N[ix, jy, iz, m, n] = max(zero(eltype(N)), N[ix, jy, iz, m, n] + dt * tendency)
-    end
-end
-
-@kernel function _add_scaled_semi_implicit_finalize_kernel!(N, explicit_part, damping, dt, Hx, Hy, iz)
-    i, j, m, n = @index(Global, NTuple)
-    ix = i + Hx
-    jy = j + Hy
-    @inbounds begin
-        λ = damping[ix, jy, iz, m, n]
-        numerator = N[ix, jy, iz, m, n] + dt * explicit_part[ix, jy, iz, m, n]
-        N[ix, jy, iz, m, n] = max(zero(eltype(N)), numerator / (one(dt) + dt * λ))
-    end
-end
-
-@kernel function _combine_kernel!(dest, a, A, b, B, Hx, Hy, iz)
-    i, j, m, n = @index(Global, NTuple)
-    ix = i + Hx
-    jy = j + Hy
-    @inbounds begin
-        dest[ix, jy, iz, m, n] = max(zero(eltype(dest)), a * A[ix, jy, iz, m, n] + b * B[ix, jy, iz, m, n])
-    end
-end
-
-@kernel function _combine_with_increment_kernel!(dest, a, A, b, dt, G, Hx, Hy, iz)
-    i, j, m, n = @index(Global, NTuple)
-    ix = i + Hx
-    jy = j + Hy
-    @inbounds begin
-        stage_value = max(zero(eltype(dest)), dest[ix, jy, iz, m, n] + dt * G[ix, jy, iz, m, n])
-        dest[ix, jy, iz, m, n] = max(zero(eltype(dest)), a * A[ix, jy, iz, m, n] + b * stage_value)
-    end
-end
-
-is_low_storage_rk3(timestepper) = timestepper === :LowStorageRK3 || timestepper === :LSRK3
-
-function time_step!(model::SpectralWaveModel, dt; callbacks=[])
-    dt > 0 || throw(ArgumentError("time step must be positive"))
-    if model.timestepper === :ForwardEuler
-        compute_tendencies!(model)
-        add_scaled!(model.action, model.tendencies, dt)
-        model.previous_tendencies_ready = false
-    elseif model.timestepper === :SemiImplicitEuler
-        compute_tendencies!(model)
-        add_scaled_semi_implicit!(model.action, model.tendencies, dt, model)
-        model.previous_tendencies_ready = false
-    elseif model.timestepper === :AB2
-        compute_tendencies!(model)
-        if model.previous_tendencies_ready
-            add_scaled_adams_bashforth2!(model.action, model.tendencies, model.previous_tendencies, dt)
-        else
-            add_scaled!(model.action, model.tendencies, dt)
-        end
-        copy_field!(model.previous_tendencies, model.tendencies)
-        model.previous_tendencies_ready = true
-    elseif model.timestepper === :RK3
-        model.previous_tendencies_ready = false
-        N0 = copy(model.action)
-        compute_tendencies!(model)
-        add_scaled!(model.action, model.tendencies, dt)
-
-        compute_tendencies!(model)
-        stage = copy(model.action)
-        add_scaled!(stage, model.tendencies, dt)
-        combine!(model.action, 0.75, N0, 0.25, stage)
-
-        compute_tendencies!(model)
-        stage = copy(model.action)
-        add_scaled!(stage, model.tendencies, dt)
-        combine!(model.action, 1/3, N0, 2/3, stage)
-    elseif is_low_storage_rk3(model.timestepper)
-        model.previous_tendencies_ready = false
-        N0 = copy(model.action)
-        compute_tendencies!(model)
-        add_scaled!(model.action, model.tendencies, dt)
-
-        compute_tendencies!(model)
-        combine_with_increment!(model.action, 0.75, N0, 0.25, dt, model.tendencies)
-
-        compute_tendencies!(model)
-        combine_with_increment!(model.action, 1/3, N0, 2/3, dt, model.tendencies)
+    if timestepper.previous_tendencies_ready
+        launch_step!(model, _adams_bashforth2_step!, G.data, G⁻.data, Δt)
     else
-        throw(ArgumentError("unsupported timestepper $(model.timestepper)"))
+        launch_step!(model, _euler_step!, G.data, Δt)
     end
-    apply_propagation_smoothing!(model, model.propagation_smoothing, dt)
-    tick!(model.clock, dt)
-    return model
+
+    copyto!(G⁻, G)
+    timestepper.previous_tendencies_ready = true
+    tick!(model.clock, Δt)
+
+    return nothing
 end
 
-update_state!(model::SpectralWaveModel; callbacks=[], kwargs...) = model
+# The three stages of SSP-RK3 evaluate tendencies at tⁿ, tⁿ + Δt, and tⁿ + Δt / 2.
+function step_action!(model, timestepper::SSPRungeKutta3TimeStepper, Δt)
+    FT = eltype(model)
+    clock = model.clock
+    G = model.tendencies
+    N⁰ = timestepper.initial_action
+    copyto!(N⁰, model.action)
+
+    # Compute the stage times a priori to avoid accumulating round-off error
+    tⁿ⁺¹ = next_time(clock, Δt)
+    tⁿ⁺½ = next_time(clock, Δt / 2)
+
+    compute_tendencies!(model; Δt, timestepper.limiter)
+    launch_step!(model, _euler_step!, G.data, Δt)
+    tick_stage!(clock, time_difference_in_seconds(tⁿ⁺¹, clock.time))
+
+    compute_tendencies!(model; Δt, timestepper.limiter)
+    launch_step!(model, _ssp_runge_kutta3_stage!, N⁰.data, G.data, Δt, convert(FT, 3 // 4), convert(FT, 1 // 4))
+    tick_stage!(clock, time_difference_in_seconds(tⁿ⁺½, clock.time))
+
+    compute_tendencies!(model; Δt, timestepper.limiter)
+    launch_step!(model, _ssp_runge_kutta3_stage!, N⁰.data, G.data, Δt, convert(FT, 1 // 3), convert(FT, 2 // 3))
+    tick_stage!(clock, time_difference_in_seconds(tⁿ⁺¹, clock.time), Δt)
+
+    return nothing
+end
+
+function step_action!(model, timestepper::SemiImplicitEulerTimeStepper, Δt)
+    λ = timestepper.damping_rate
+    compute_tendencies!(model; Δt, timestepper.limiter, damping_rate=λ)
+    launch_step!(model, _semi_implicit_euler_step!, model.tendencies.data, λ.data, Δt)
+    tick!(model.clock, Δt)
+    return nothing
+end

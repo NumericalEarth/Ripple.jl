@@ -1,330 +1,207 @@
-import Oceananigans.Grids: column_depthᶜᶜᵃ
-import Oceananigans.Architectures: architecture, device
-import Oceananigans.Fields: ConstantField, Field, field
-import KernelAbstractions
-import KernelAbstractions: @kernel, @index
+"""
+    InfiniteDepth()
+
+Water depth for which waves obey the deep-water dispersion relation ``σ² = g κ``.
+"""
+struct InfiniteDepth end
 
 """
-    AbstractLagrangianVelocities
+    PrescribedVelocities(u, v; q_grid=nothing, Nz=nothing, surface_spacing=nothing, vertical_stretching=2)
 
-Tag selecting how the Lagrangian-mean velocity `uᴸ` that drives Doppler
-shifting and kinematic refraction is supplied. Three concrete choices ship
-with Ripple; see `ZeroVelocities`, `PrescribedVelocities`, and
-`PseudomomentumVelocities`.
-"""
-abstract type AbstractLagrangianVelocities end
+Lagrangian-mean velocities `u`, `v` that Doppler-shift and refract the waves. `u` and `v` may be
+Oceananigans `Field`s, whose grid then supplies the vertical grid for the [`QTransform`](@ref),
+or three-dimensional arrays on the vertical grid `q_grid`. If the model grid is `Flat` in the vertical and `q_grid`
+is not provided, a stretched vertical grid with `Nz` cells is built from the model `depth`.
 
+The Doppler velocity is computed from `u`, `v` when the model is built. Call `update_coupling!(model)`
+after changing `u` or `v`.
 """
-    ZeroVelocities()
-
-`uᴸ = 0`. Waves propagate at their intrinsic group velocity, determined by
-the model `depth`, with no Doppler shift and no kinematic refraction.
-"""
-struct ZeroVelocities <: AbstractLagrangianVelocities end
-
-"""
-    PrescribedVelocities(; u, v, q_grid=nothing)
-
-`uᴸ` supplied as user-provided `u` and `v` fields (arrays or functions
-accepted by `PrescribedLagrangianMeanCurrent`). When `u` and `v` are
-Oceananigans `Field`s, their grid supplies the vertical Q-transform grid.
-Array inputs may supply `q_grid` explicitly when the wave model grid is Flat.
-"""
-struct PrescribedVelocities{U, V, QG, NZ, SS, VS} <: AbstractLagrangianVelocities
+struct PrescribedVelocities{U, V, G, P}
     u :: U
     v :: V
-    q_grid :: QG
-    Nz :: NZ
-    surface_spacing :: SS
-    vertical_stretching :: VS
+    q_grid :: G
+    q_grid_parameters :: P
 end
 
-PrescribedVelocities(u, v) = PrescribedVelocities(u, v, nothing, nothing, nothing, 2)
+PrescribedVelocities(u, v; q_grid=nothing, Nz=nothing, surface_spacing=nothing, vertical_stretching=2) =
+    PrescribedVelocities(u, v, q_grid, (; Nz, surface_spacing, vertical_stretching))
 
-function PrescribedVelocities(; u, v, q_grid=nothing, vertical_grid=nothing,
-                              depth=nothing, Nz=nothing,
-                              surface_spacing=nothing, vertical_stretching=2)
-    depth === nothing ||
-        throw(ArgumentError("`depth` is a SpectralWaveModel kwarg; pass `SpectralWaveModel(...; depth=...)` instead of putting `depth` in `velocities`"))
-    q_grid !== nothing && vertical_grid !== nothing &&
-        throw(ArgumentError("PrescribedVelocities cannot contain both `q_grid` and `vertical_grid`"))
-    return PrescribedVelocities(u, v, q_grid === nothing ? vertical_grid : q_grid,
-                                Nz, surface_spacing, vertical_stretching)
+PrescribedVelocities(; u, v, kwargs...) = PrescribedVelocities(u, v; kwargs...)
+
+"""
+    PseudomomentumVelocities(; q_grid=nothing, Nz=nothing, surface_spacing=nothing, vertical_stretching=2)
+
+Lagrangian-mean velocities equal to the pseudomomentum of the waves, so that the waves Doppler-shift
+and refract themselves. The pseudomomentum is distributed over the vertical cells of `q_grid`, which defaults
+to the model grid. If the model grid is `Flat` in the vertical and `q_grid` is not provided,
+a stretched vertical grid with `Nz` cells is built from the model `depth`.
+"""
+struct PseudomomentumVelocities{G, P}
+    q_grid :: G
+    q_grid_parameters :: P
+end
+
+PseudomomentumVelocities(; q_grid=nothing, Nz=nothing, surface_spacing=nothing, vertical_stretching=2) =
+    PseudomomentumVelocities(q_grid, (; Nz, surface_spacing, vertical_stretching))
+
+materialize_velocities(::Nothing) = nothing
+materialize_velocities(velocities::Union{PrescribedVelocities, PseudomomentumVelocities}) = velocities
+materialize_velocities(velocities::NamedTuple) = PrescribedVelocities(; velocities...)
+
+#####
+##### Water depth
+#####
+
+const depth_location = (Center(), Center(), nothing)
+
+materialize_depth(depth::InfiniteDepth, grid) = depth
+
+function materialize_depth(depth::Number, grid)
+    depth > 0 || throw(ArgumentError("depth must be positive"))
+    return convert(eltype(grid), depth)
+end
+
+# Columns of zero depth are land
+function materialize_depth(depth, grid)
+    depth_field = Field(depth_location, grid)
+    set!(depth_field, depth)
+    minimum(depth_field) >= 0 || throw(ArgumentError("depth must be nonnegative"))
+    maximum(depth_field) > 0 || throw(ArgumentError("depth must be positive somewhere"))
+    return depth_field
+end
+
+# The depth of the water column below a grid with a resolved vertical coordinate,
+# such as an `ImmersedBoundaryGrid` with a bottom
+function materialize_depth(depth_grid::AbstractGrid, grid)
+    size(depth_grid)[1:2] == size(grid)[1:2] ||
+        throw(ArgumentError("the depth grid must match the model grid in the horizontal"))
+    depth = column_depth(depth_grid)
+    depth isa Number && return materialize_depth(depth, grid)
+    Nx, Ny, _ = size(grid)
+    return materialize_depth(reshape(Array(depth), Nx, Ny, 1), grid)
 end
 
 """
-    PseudomomentumVelocities(; q_grid=nothing)
+    default_depth(grid, velocities)
 
-`uᴸ = p`, where `p(x, y, z)` is the wave pseudomomentum derived from the
-current action `N`. This is a self-coupled mode — there is no ocean model;
-the waves drive their own Doppler shift. The coupling refreshes once per RK3
-stage. If `q_grid` is omitted for a Flat wave grid, `SpectralWaveModel` must
-be constructed with finite `depth` so Ripple can build a stretched vertical Q
-grid from the depth and spectral wavenumber range.
+Return the grid that determines the water depth when the model `depth` is not given: the model `grid`
+if it resolves the vertical, the grid of the `velocities` otherwise, or `InfiniteDepth()` if neither has a
+vertical coordinate. With a single depth, the dispersion relation, the refraction by bathymetry,
+and the Q-transform are consistent.
 """
-struct PseudomomentumVelocities{QG, NZ, SS, VS} <: AbstractLagrangianVelocities
-    q_grid :: QG
-    Nz :: NZ
-    surface_spacing :: SS
-    vertical_stretching :: VS
+function default_depth(grid, velocities)
+    topology(grid, 3) === Flat || return grid
+    vertical_grid = velocities_vertical_grid(velocities)
+    isnothing(vertical_grid) && return InfiniteDepth()
+    return vertical_grid
 end
 
-function PseudomomentumVelocities(; q_grid=nothing, vertical_grid=nothing,
-                                  depth=nothing, Nz=nothing,
-                                  surface_spacing=nothing, vertical_stretching=2)
-    depth === nothing ||
-        throw(ArgumentError("`depth` is a SpectralWaveModel kwarg; pass `SpectralWaveModel(...; depth=...)` instead of putting `depth` in `velocities`"))
-    q_grid !== nothing && vertical_grid !== nothing &&
-        throw(ArgumentError("PseudomomentumVelocities cannot contain both `q_grid` and `vertical_grid`"))
-    return PseudomomentumVelocities(q_grid === nothing ? vertical_grid : q_grid,
-                                    Nz, surface_spacing, vertical_stretching)
+velocities_vertical_grid(::Nothing) = nothing
+velocities_vertical_grid(velocities::PseudomomentumVelocities) = velocities.q_grid
+
+function velocities_vertical_grid(velocities::PrescribedVelocities)
+    isnothing(velocities.q_grid) || return velocities.q_grid
+    return velocity_grid(velocities.u)
 end
 
-"""
-    build_coupling(velocities, grid, spectral_grid, model_depth; FT)
+# Depth as a number or an (Nx, Ny) array, for use in kernels
+depth_values(depth::Number) = depth
+depth_values(depth::AbstractField) = view(interior(depth), :, :, 1)
 
-Materialize the per-architecture coupling state that backs the chosen
-`velocities` paradigm. Called once during `SpectralWaveModel` construction.
-"""
-# Water depth driving the Q-transform vertical projection. Uses Oceananigans'
-# staggered `column_depthᶜᶜᵃ` accessor so flat-bottom grids resolve to
-# `grid.Lz` and ImmersedBoundaryGrid resolves to the local column depth.
-function grid_depth(grid)
-    Nx, Ny = grid.Nx, grid.Ny
-    d11 = column_depthᶜᶜᵃ(1, 1, grid)
-    arch = architecture(grid)
-    depth = device_zeros(arch, typeof(d11), (Nx, Ny))
-    kernel = _grid_depth_kernel!(device(arch), (16, 16), (Nx, Ny))
-    kernel(depth, grid)
-    KernelAbstractions.synchronize(device(arch))
-    depth_host = Array(depth)
-    return all(==(d11), depth_host) ? d11 : depth_host  # scalar when uniform
-end
+maximum_depth(depth::Number) = depth
+maximum_depth(depth::AbstractField) = maximum(depth)
 
-@kernel function _grid_depth_kernel!(depth, grid)
+@kernel function _compute_column_depth!(depth, grid)
     i, j = @index(Global, NTuple)
-    @inbounds depth[i, j] = column_depthᶜᶜᵃ(i, j, grid)
+    @inbounds depth[i, j] = max(column_depthᶜᶜᵃ(i, j, 1, grid), zero(eltype(depth)))
 end
 
-velocity_grid(a::Field) = a.grid
-velocity_grid(a) = nothing
-
-const horizontal_depth_location = (Center, Center, Nothing)
-
-function validate_horizontal_depth(depth::Number, model_grid; name="depth")
-    depth > 0 || throw(ArgumentError("$name must be positive"))
-    return depth
+# The depth of the water column on `grid`: a number if uniform, and an (Nx, Ny) array otherwise.
+function column_depth(grid)
+    arch = architecture(grid)
+    Nx, Ny, _ = size(grid)
+    depth = zeros(arch, eltype(grid), Nx, Ny)
+    launch!(arch, grid, (Nx, Ny), _compute_column_depth!, depth, grid)
+    minimum_depth, maximum_depth = extrema(depth)
+    return minimum_depth == maximum_depth ? minimum_depth : depth
 end
 
-function validate_horizontal_depth(depth::AbstractArray, model_grid; name="depth")
-    data = collect(float.(depth))
-    size(data) == horizontal_size(model_grid) ||
-        throw(ArgumentError("$name must be a scalar or have size $(horizontal_size(model_grid)) on the horizontal wave grid"))
-    all(>(0), data) ||
-        throw(ArgumentError("$name values must be positive"))
-    return data
+# The Q-transform of land columns, whose depth is zero, uses the smallest depth of the water columns.
+# Land has no waves, so this only keeps the Doppler velocity finite next to the coast.
+q_projection_depth(depth::Number) = depth
+
+function q_projection_depth(depth::AbstractField)
+    values = depth_values(depth)
+    minimum(values) > 0 && return values
+    shallowest = minimum(d -> ifelse(d > 0, d, oftype(d, Inf)), values)
+    return max.(values, shallowest)
 end
 
-function horizontal_depth_field_data(depth::Field, model_grid; name="depth")
-    compatible_horizontal_grid(depth.grid, model_grid) ||
-        throw(ArgumentError("$name Field must live on the horizontal wave grid"))
+#####
+##### Vertical grids for the Q-transform
+#####
 
-    architecture(depth.grid) == architecture(model_grid) ||
-        throw(ArgumentError("$name Field must live on the same architecture as the wave model grid"))
-
-    data = field_storage(depth)
-    Nx, Ny = horizontal_size(model_grid)
-    depth_data = if size(data) == (Nx, Ny, 1)
-        @view data[:, :, 1]
-    elseif size(data) == (Nx, Ny)
-        data
-    else
-        throw(ArgumentError("$name Field must have horizontal size $(horizontal_size(model_grid))"))
-    end
-
-    validate_horizontal_depth(depth_data, model_grid; name)
-    return depth_data
+function horizontal_faces(grid, dim)
+    cpu_grid = on_architecture(CPU(), grid)
+    N = size(grid, dim)
+    return dim == 1 ? [xnode(i, 1, 1, cpu_grid, Face(), Center(), Center()) for i in 1:N+1] :
+                      [ynode(1, j, 1, cpu_grid, Center(), Face(), Center()) for j in 1:N+1]
 end
 
-finite_depth_values(depth::Number, model_grid; name="depth") =
-    validate_horizontal_depth(depth, model_grid; name)
+"""
+    stretched_q_grid(grid, spectral_grid, depth; Nz=nothing, surface_spacing=nothing, vertical_stretching=2)
 
-finite_depth_values(depth::AbstractArray, model_grid; name="depth") =
-    validate_horizontal_depth(depth, model_grid; name)
-
-finite_depth_values(depth::ConstantField, model_grid; name="depth") =
-    validate_horizontal_depth(depth.constant, model_grid; name)
-
-finite_depth_values(depth::Field, model_grid; name="depth") =
-    horizontal_depth_field_data(depth, model_grid; name)
-
-function validate_materialized_model_depth(depth::ConstantField, model_grid)
-    finite_depth_values(depth, model_grid; name="model `depth`")
-    return depth
-end
-
-function validate_materialized_model_depth(depth::Field, model_grid)
-    finite_depth_values(depth, model_grid; name="model `depth`")
-    return depth
-end
-
-function validate_materialized_model_depth(depth, model_grid)
-    depth = Field(depth)
-    finite_depth_values(depth, model_grid; name="model `depth`")
-    return depth
-end
-
-validate_model_depth(depth::InfiniteDepth, model_grid) = depth
-function validate_model_depth(depth::Union{Number, Function, ConstantField}, model_grid)
-    depth = field(horizontal_depth_location, depth, model_grid)
-    return validate_materialized_model_depth(depth, model_grid)
-end
-validate_model_depth(depth::Field, model_grid) =
-    validate_materialized_model_depth(depth, model_grid)
-validate_model_depth(depth::AbstractArray, model_grid) =
-    throw(ArgumentError("model `depth` must be InfiniteDepth(), a positive number, a function, or an Oceananigans Field on the horizontal wave grid; raw arrays are not accepted"))
-validate_model_depth(depth, model_grid) =
-    throw(ArgumentError("model `depth` must be InfiniteDepth(), a positive number, a function, or an Oceananigans Field on the horizontal wave grid; raw arrays are not accepted"))
-
-max_depth(depth::Number) = depth
-max_depth(depth::AbstractArray) = maximum(Array(depth))
-
-q_projection_depth(depth::InfiniteDepth, q_grid) = grid_depth(q_grid)
-q_projection_depth(depth, q_grid) =
-    finite_depth_values(depth, q_grid; name="model `depth`")
-
-function automatic_q_grid(model_grid, spectral_grid, depth;
-                          Nz=nothing, surface_spacing=nothing,
-                          vertical_stretching=2, FT=grid_float_type(model_grid))
+Return a grid with the horizontal cells of `grid` and `Nz` vertical cells with faces at
+``z_k = -H (1 - k / N_z)^s``, where ``H`` is the maximum `depth` and ``s`` is `vertical_stretching`.
+By default, `Nz` is chosen so that the surface cell resolves ``Q`` for the largest wavenumber of
+`spectral_grid`, with `surface_spacing = 1 / (20 κ_max)`.
+"""
+function stretched_q_grid(grid, spectral_grid, depth; Nz=nothing, surface_spacing=nothing, vertical_stretching=2)
     spectral_grid isa PolarWaveVectorGrid ||
-        throw(ArgumentError("automatic Q-grid selection requires a PolarWaveVectorGrid"))
+        throw(ArgumentError("building a vertical grid for the Q-transform requires a PolarWaveVectorGrid"))
+    depth isa InfiniteDepth &&
+        throw(ArgumentError("a vertically-Flat grid requires either a finite model `depth` or a `q_grid` for the velocities"))
+    vertical_stretching > 1 || throw(ArgumentError("`vertical_stretching` must be greater than 1"))
 
-    is_infinite_depth(depth) &&
-        throw(ArgumentError("automatic Q-grid selection requires finite model `depth`"))
-    depth_values = finite_depth_values(depth, model_grid; name="model `depth`")
-    H = FT(max_depth(depth_values))
-    κ = Array(spectral_grid.κ)
-    κmax = maximum(κ)
-    default_surface_spacing = inv(20 * FT(κmax))
-    Δz_surface = surface_spacing === nothing ? default_surface_spacing : FT(surface_spacing)
-    Δz_surface > 0 || throw(ArgumentError("automatic Q-grid `surface_spacing` must be positive"))
+    FT = eltype(grid)
+    H = convert(FT, maximum_depth(depth))
+    κ_max = maximum(spectral_grid.κ)
+    Δz = isnothing(surface_spacing) ? 1 / (20 * κ_max) : surface_spacing
+    Nz = isnothing(Nz) ? max(16, ceil(Int, (H / Δz)^(1 / vertical_stretching))) : Nz
+    z = [-H * (1 - convert(FT, k) / Nz)^vertical_stretching for k in 0:Nz]
 
-    stretch = FT(vertical_stretching)
-    stretch > 1 || throw(ArgumentError("automatic Q-grid `vertical_stretching` must be greater than 1"))
-    Nz = Nz === nothing ? max(16, ceil(Int, (H / Δz_surface)^(inv(stretch)))) : Int(Nz)
-    Nz > 0 || throw(ArgumentError("automatic Q-grid `Nz` must be positive"))
+    Nx, Ny, _ = size(grid)
+    TX, TY, _ = topology(grid)
 
-    z = [ -H * (one(FT) - FT(k) / FT(Nz))^stretch for k in 0:Nz ]
-    TX, TY, _ = OceanGrids.topology(model_grid)
-    return RectilinearGrid(architecture(model_grid), FT;
-                           size=(model_grid.Nx, model_grid.Ny, Nz),
-                           x=xfaces(model_grid),
-                           y=yfaces(model_grid),
-                           z,
-                           topology=(TX, TY, Bounded))
+    # Flat horizontal dimensions have no size and no coordinate
+    x = TX === Flat ? (;) : (; x = horizontal_faces(grid, 1))
+    y = TY === Flat ? (;) : (; y = horizontal_faces(grid, 2))
+    horizontal_size = (TX === Flat ? () : (Nx,))..., (TY === Flat ? () : (Ny,))...
+
+    return RectilinearGrid(architecture(grid), FT;
+                           size = (horizontal_size..., Nz),
+                           x..., y..., z,
+                           topology = (TX, TY, Bounded))
 end
 
-function compatible_horizontal_grid(a, b)
-    return horizontal_size(a) == horizontal_size(b) &&
-           xnodes(a) == xnodes(b) &&
-           ynodes(a) == ynodes(b) &&
-           xfaces(a) == xfaces(b) &&
-           yfaces(a) == yfaces(b) &&
-           OceanGrids.topology(a)[1:2] == OceanGrids.topology(b)[1:2]
+velocity_grid(u::AbstractField) = u.grid
+velocity_grid(u) = nothing
+
+velocity_vertical_size(u::AbstractArray) = size(u, 3)
+velocity_vertical_size(u) = nothing
+
+default_q_grid(grid, spectral_grid, depth, parameters) =
+    topology(grid, 3) === Flat ? stretched_q_grid(grid, spectral_grid, depth; parameters...) : grid
+
+function q_grid(velocities::PrescribedVelocities, grid, spectral_grid, depth)
+    isnothing(velocities.q_grid) || return velocities.q_grid
+    isnothing(velocity_grid(velocities.u)) || return velocity_grid(velocities.u)
+    parameters = velocities.q_grid_parameters
+    Nz = isnothing(parameters.Nz) ? velocity_vertical_size(velocities.u) : parameters.Nz
+    return default_q_grid(grid, spectral_grid, depth, merge(parameters, (; Nz)))
 end
 
-function validate_q_grid(q_grid, model_grid)
-    has_flat_vertical_topology(q_grid) &&
-        throw(ArgumentError("velocity `q_grid` must have a resolved vertical coordinate; the wave model grid may be Flat, but the Q-transform grid cannot be Flat"))
-
-    compatible_horizontal_grid(q_grid, model_grid) ||
-        throw(ArgumentError("velocity `q_grid` must match the wave model grid horizontally"))
-
-    architecture(q_grid) == architecture(model_grid) ||
-        throw(ArgumentError("velocity `q_grid` must live on the same architecture as the wave model grid"))
-
-    return q_grid
-end
-
-function validate_velocity_field_grid(field_grid, q_grid, name)
-    field_grid === nothing && return nothing
-    compatible_model_physical_grid(field_grid, q_grid) ||
-        throw(ArgumentError("velocity field `$name` must live on the same grid as the inferred or supplied velocity `q_grid`"))
-    return nothing
-end
-
-function prescribed_q_grid(v::PrescribedVelocities, model_grid, spectral_grid, model_depth;
-                           FT=grid_float_type(model_grid))
-    u_grid = velocity_grid(v.u)
-    v_grid = velocity_grid(v.v)
-    q_grid = if v.q_grid !== nothing
-        v.q_grid
-    elseif u_grid !== nothing
-        u_grid
-    elseif v_grid !== nothing
-        v_grid
-    elseif has_flat_vertical_topology(model_grid)
-        is_infinite_depth(model_depth) &&
-            throw(ArgumentError("Flat wave grids require finite model `depth` or `q_grid` for array-valued prescribed velocities"))
-        Nz = v.Nz === nothing ? size(current_data(v.u), 3) : v.Nz
-        automatic_q_grid(model_grid, spectral_grid, model_depth;
-                         Nz, surface_spacing=v.surface_spacing,
-                         vertical_stretching=v.vertical_stretching, FT)
-    else
-        model_grid
-    end
-
-    validate_q_grid(q_grid, model_grid)
-    validate_velocity_field_grid(u_grid, q_grid, "u")
-    validate_velocity_field_grid(v_grid, q_grid, "v")
-
-    return q_grid
-end
-
-build_coupling(::ZeroVelocities, grid, spectral_grid, model_depth; FT=Float64) = nothing
-
-function build_coupling(v::PrescribedVelocities, grid, spectral_grid, model_depth; FT=Float64)
-    q_grid = prescribed_q_grid(v, grid, spectral_grid, model_depth; FT)
-    q_depth = q_projection_depth(model_depth, q_grid)
-    current = PrescribedLagrangianMeanCurrent(u=v.u, v=v.v, depth=q_depth)
-    qtransform = QTransform(QKernel(FT), q_grid)
-    return CWCMPrescribedCurrentCoupling(current, qtransform, spectral_grid.κ)
-end
-
-function build_coupling(v::PseudomomentumVelocities, grid, spectral_grid, model_depth; FT=Float64)
-    q_grid = if v.q_grid !== nothing
-        v.q_grid
-    elseif has_flat_vertical_topology(grid)
-        is_infinite_depth(model_depth) &&
-            throw(ArgumentError("Flat wave grids require finite model `depth` or `q_grid` for PseudomomentumVelocities"))
-        automatic_q_grid(grid, spectral_grid, model_depth;
-                         Nz=v.Nz, surface_spacing=v.surface_spacing,
-                         vertical_stretching=v.vertical_stretching, FT)
-    else
-        grid
-    end
-
-    validate_q_grid(q_grid, grid)
-    qtransform = QTransform(QKernel(FT), q_grid)
-    q_depth = q_projection_depth(model_depth, q_grid)
-    return CWCMPseudomomentumCoupling(grid, qtransform, spectral_grid, q_depth)
-end
-
-# Convenience: a bare NamedTuple `(; u, v)` is interpreted as prescribed
-# velocities. Reserves the longer-form `PrescribedVelocities` for callers that
-# want to be explicit about the velocity paradigm.
-function build_coupling(nt::NamedTuple, grid, spectral_grid, model_depth; FT=Float64)
-    haskey(nt, :u) && haskey(nt, :v) ||
-        throw(ArgumentError("velocities NamedTuple must contain `u` and `v` (got keys $(keys(nt)))"))
-    haskey(nt, :depth) &&
-        throw(ArgumentError("`depth` is a SpectralWaveModel kwarg; pass `SpectralWaveModel(...; depth=...)` instead of putting `depth` in `velocities`"))
-    haskey(nt, :q_grid) && haskey(nt, :vertical_grid) &&
-        throw(ArgumentError("velocities NamedTuple cannot contain both `q_grid` and `vertical_grid`"))
-    q_grid = haskey(nt, :q_grid) ? nt.q_grid : (haskey(nt, :vertical_grid) ? nt.vertical_grid : nothing)
-    Nz = haskey(nt, :Nz) ? nt.Nz : nothing
-    surface_spacing = haskey(nt, :surface_spacing) ? nt.surface_spacing : nothing
-    vertical_stretching = haskey(nt, :vertical_stretching) ? nt.vertical_stretching : 2
-    return build_coupling(PrescribedVelocities(nt.u, nt.v, q_grid,
-                                               Nz, surface_spacing, vertical_stretching),
-                          grid, spectral_grid, model_depth; FT)
+function q_grid(velocities::PseudomomentumVelocities, grid, spectral_grid, depth)
+    isnothing(velocities.q_grid) || return velocities.q_grid
+    return default_q_grid(grid, spectral_grid, depth, velocities.q_grid_parameters)
 end

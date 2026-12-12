@@ -1,4 +1,4 @@
-include("diagnostic_operations.jl")
+include("spectral_reductions.jl")
 include("moments.jl")
+include("peaks.jl")
 include("bulk_statistics.jl")
-include("cfl.jl")

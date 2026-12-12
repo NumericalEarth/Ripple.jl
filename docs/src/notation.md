@@ -41,7 +41,8 @@ coordinates. Ripple often discretizes the same spectrum on polar
 | ``\boldsymbol{k}`` | `kx, ky` | Horizontal wavevector |
 | ``\kappa`` | `κ` | Radial wavenumber, ``\lVert \boldsymbol{k} \rVert`` |
 | ``\phi`` | `φ` | Wave direction |
-| ``N`` | `model.action`, `N` | Wave action density / finite-volume cell average |
+| ``N`` | `model.action`, `N` | Wave action density, ``g \Psi / \sigma`` |
+| ``\Psi`` | | Wavenumber spectrum of surface elevation variance |
 | ``G`` | `model.tendencies`, `G` | Tendency of `N`, including transport and sources |
 | ``S_N`` | `sources` | Source contribution to the action equation |
 | ``\sigma`` | `σ` in text | Intrinsic wave frequency |
@@ -50,10 +51,11 @@ coordinates. Ripple often discretizes the same spectrum on polar
 | ``\dot{\boldsymbol{x}}`` | transport velocity | Ray velocity in physical space |
 | ``\dot{\boldsymbol{k}}`` | refraction velocity | Ray velocity in wavevector space |
 | ``\boldsymbol{u}^{L}`` | `u`, `v` velocity fields | Lagrangian-mean horizontal velocity |
-| ``\boldsymbol{U}`` | `Ux`, `Uy` caches | Q-projected Doppler velocity for each ``\kappa`` |
+| ``\boldsymbol{U}`` | `Ux`, `Uy` | Q-projected Doppler velocity for each ``\kappa`` |
 | ``Q`` | `QKernel`, `QTransform` | Vertical weighting kernel for wave-current coupling |
 | ``\boldsymbol{p}`` | `pseudomomentum_fields` | Wave pseudomomentum |
-| ``m_0`` | `m0` | Zeroth spectral moment, total action over the spectrum |
+| ``m_0`` | `m0` | Zeroth spectral moment, the wave action per unit area |
+| ``H_s`` | `significant_wave_height` | Significant wave height |
 | ``\Delta t`` | `dt`, `Δt` | Time step |
 | ``L_s, L_n`` | internal GSE lengths | Tolman spatial-averaging extents |
 
